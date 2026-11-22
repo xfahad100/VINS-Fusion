@@ -446,12 +446,17 @@ void Estimator::processMeasurements() {
             last_status = navbridge::monotonic_ns();
             if (last_status-last_pipeline_report >= 1000000000ULL) {
                 last_pipeline_report = last_status;
-                std::fprintf(stderr,"VINS_PIPELINE sensor_ns=%llu coalesced=%llu enqueue_age_ms=%.3f queue_wait_ms=%.3f processing_ms=%.3f end_age_ms=%.3f\n",
+                // Same text to stderr (journald, unchanged) and to this session's log file.
+                char pipeline_line[256];
+                std::snprintf(pipeline_line, sizeof(pipeline_line),
+                    "VINS_PIPELINE sensor_ns=%llu coalesced=%llu enqueue_age_ms=%.3f queue_wait_ms=%.3f processing_ms=%.3f end_age_ms=%.3f",
                     (unsigned long long)feature.header.sensor_ns, (unsigned long long)coalesced_frames,
                     (int64_t(feature.enqueued_ns)-int64_t(feature.header.capture_ns))*1e-6,
                     (int64_t(now)-int64_t(feature.enqueued_ns))*1e-6,
                     (int64_t(last_status)-int64_t(now))*1e-6,
                     (int64_t(last_status)-int64_t(feature.header.capture_ns))*1e-6);
+                std::fprintf(stderr, "%s\n", pipeline_line);
+                navbridge::log_line(navbridge::LogLevel::Info, "pipeline", pipeline_line);
             }
         } else if (now - last_status > 100000000) {
             last_status = now;
