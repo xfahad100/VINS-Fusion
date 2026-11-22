@@ -82,7 +82,7 @@ MarginalizationInfo::~MarginalizationInfo()
     //ROS_WARN("release marginlizationinfo");
     
     for (auto it = parameter_block_data.begin(); it != parameter_block_data.end(); ++it)
-        delete it->second;
+        delete[] it->second;
 
     for (int i = 0; i < (int)factors.size(); i++)
     {
@@ -154,14 +154,18 @@ void* ThreadsConstructA(void* threadsstruct)
     {
         for (int i = 0; i < static_cast<int>(it->parameter_blocks.size()); i++)
         {
-            int idx_i = p->parameter_block_idx[reinterpret_cast<long>(it->parameter_blocks[i])];
+            const auto index_i = p->parameter_block_idx.find(reinterpret_cast<long>(it->parameter_blocks[i]));
+            if (index_i == p->parameter_block_idx.end()) continue; // conditioned constant
+            int idx_i = index_i->second;
             int size_i = p->parameter_block_size[reinterpret_cast<long>(it->parameter_blocks[i])];
             if (size_i == 7)
                 size_i = 6;
             Eigen::MatrixXd jacobian_i = it->jacobians[i].leftCols(size_i);
             for (int j = i; j < static_cast<int>(it->parameter_blocks.size()); j++)
             {
-                int idx_j = p->parameter_block_idx[reinterpret_cast<long>(it->parameter_blocks[j])];
+                const auto index_j = p->parameter_block_idx.find(reinterpret_cast<long>(it->parameter_blocks[j]));
+                if (index_j == p->parameter_block_idx.end()) continue;
+                int idx_j = index_j->second;
                 int size_j = p->parameter_block_size[reinterpret_cast<long>(it->parameter_blocks[j])];
                 if (size_j == 7)
                     size_j = 6;
@@ -182,6 +186,9 @@ void* ThreadsConstructA(void* threadsstruct)
 
 void MarginalizationInfo::marginalize()
 {
+    // Frozen blocks still participate in residual evaluation at their fixed
+    // values, but have no optimization increments or normal-equation columns.
+    for (long address : constant_blocks) parameter_block_idx.erase(address);
     int pos = 0;
     for (auto &it : parameter_block_idx)
     {
@@ -193,7 +200,7 @@ void MarginalizationInfo::marginalize()
 
     for (const auto &it : parameter_block_size)
     {
-        if (parameter_block_idx.find(it.first) == parameter_block_idx.end())
+        if (!constant_blocks.count(it.first) && parameter_block_idx.find(it.first) == parameter_block_idx.end())
         {
             parameter_block_idx[it.first] = pos;
             pos += localSize(it.second);
@@ -202,6 +209,11 @@ void MarginalizationInfo::marginalize()
 
     n = pos - m;
     //ROS_INFO("marginalization, pos: %d, m: %d, n: %d, size: %d", pos, m, n, (int)parameter_block_idx.size());
+    if(n == 0) {
+        // Nothing variable survives: the eliminated objective is constant.
+        valid = false;
+        return;
+    }
     if(m == 0)
     {
         valid = false;
@@ -244,6 +256,7 @@ void MarginalizationInfo::marginalize()
 
 
     TicToc t_thread_summing;
+    const int workers = std::max(1,std::min(NUM_THREADS,thread_count));
     pthread_t tids[NUM_THREADS];
     ThreadsStruct threadsstruct[NUM_THREADS];
     int i = 0;
@@ -251,9 +264,9 @@ void MarginalizationInfo::marginalize()
     {
         threadsstruct[i].sub_factors.push_back(it);
         i++;
-        i = i % NUM_THREADS;
+        i = i % workers;
     }
-    for (int i = 0; i < NUM_THREADS; i++)
+    for (int i = 0; i < workers; i++)
     {
         TicToc zero_matrix;
         threadsstruct[i].A = Eigen::MatrixXd::Zero(pos,pos);
@@ -267,7 +280,7 @@ void MarginalizationInfo::marginalize()
             ROS_BREAK();
         }
     }
-    for( int i = NUM_THREADS - 1; i >= 0; i--)  
+    for( int i = workers - 1; i >= 0; i--)  
     {
         pthread_join( tids[i], NULL ); 
         A += threadsstruct[i].A;

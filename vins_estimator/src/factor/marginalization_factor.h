@@ -13,6 +13,7 @@
 #include <pthread.h>
 #include <ceres/ceres.h>
 #include <unordered_map>
+#include <unordered_set>
 
 #include "../utility/utility.h"
 #include "../utility/tic_toc.h"
@@ -60,11 +61,15 @@ class MarginalizationInfo
     int globalSize(int size) const;
     void addResidualBlockInfo(ResidualBlockInfo *residual_block_info);
     void preMarginalize();
+    // Condition on parameters held constant in the actual Ceres problem.
+    void setParameterBlockConstant(double *block) { constant_blocks.insert(reinterpret_cast<long>(block)); }
+    std::unordered_set<long> constant_blocks;
     void marginalize();
     std::vector<double *> getParameterBlocks(std::unordered_map<long, double *> &addr_shift);
 
     std::vector<ResidualBlockInfo *> factors;
     int m, n;
+    int thread_count = 2; // bounded by the same configured solver thread budget
     std::unordered_map<long, int> parameter_block_size; //global size
     int sum_block_size;
     std::unordered_map<long, int> parameter_block_idx; //local size
