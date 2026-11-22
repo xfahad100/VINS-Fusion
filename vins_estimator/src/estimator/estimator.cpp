@@ -9,34 +9,97 @@
 
 #include "estimator.h"
 #include "../utility/visualization.h"
+#include <cstdio>
+#include "navbridge/solver_diagnostics.hpp"
+#include "navbridge/feature_schedule.hpp"
 
-extern bool gogogo;
+extern std::atomic<bool> gogogo;
 
-Estimator::Estimator(): f_manager{Rs}
-{
+Estimator::Estimator() : f_manager{Rs} {
     ROS_INFO("init begins");
     initThreadFlag = false;
-    clearState();
+    clearState(navbridge::ResetStartup);
 }
 
-Estimator::~Estimator()
-{
-    if (MULTIPLE_THREAD)
-    {
+Estimator::~Estimator() {
+    if (processThread.joinable()) {
+        gogogo = false;
         processThread.join();
         printf("process thread finished\n");
     }
+    nav_constructed = false;
+    clearState(navbridge::ResetShutdown);
 }
 
-void Estimator::clearState()
-{
-    //mProcess.lock();
-    while(!accBuf.empty())
+navbridge::ResetSnapshot Estimator::resetSnapshot(bool initialized) const {
+    navbridge::ResetSnapshot s;
+    s.host_ns = navbridge::monotonic_ns();
+    s.state = nav_health.state; s.generation = nav_health.generation; s.resets = nav_health.resets;
+    s.quality = nav_pose.quality; s.faults = nav_pose.faults; s.flags = nav_header.flags;
+    s.sensor_flags = nav_sensor_flags; s.tracker_session = nav_tracker_session;
+    s.tracker_status_ns = nav_tracker_status_host;
+    s.tracker_generation = nav_tracker_generation; s.tracker_resets = nav_tracker_resets;
+    s.image_sensor_s = nav_last_feature_t; s.imu_sensor_s = nav_last_imu_t;
+    s.image_capture_ns = nav_last_feature_host; s.imu_capture_ns = nav_last_imu_host;
+    s.solved_sensor_ns = nav_header.sensor_ns; s.solved_capture_ns = nav_header.capture_ns;
+    s.imu_gap_s = nav_imu_gap; s.last_observation = nav_stats; s.limits = nav_health.limits;
+    s.solver_ok = nav_solver_ok; s.residual_rms = nav_residual_rms;
+    s.imu_queue = accBuf.size(); s.feature_queue = featureBuf.size();
+    s.active_tracks = f_manager.feature.size();
+    if (initialized) {
+        s.first_imu_pose = initFirstPoseFlag;
+        s.solver_phase = int(solver_flag);
+        s.metrics_valid = first_imu;
+        const int i = std::max(0, std::min(frame_count, WINDOW_SIZE));
+        s.speed_mps = Vs[i].norm(); s.acc_bias = Bas[i].norm(); s.gyro_bias = Bgs[i].norm();
+        s.gyro_radps = first_imu ? (gyr_0-Bgs[i]).norm() : 0;
+        s.numeric_valid = true; s.rotation_valid = true;
+        for (int j = 0; j <= i; ++j) {
+            s.numeric_valid = s.numeric_valid && Rs[j].allFinite() && Ps[j].allFinite() &&
+                Vs[j].allFinite() && Bas[j].allFinite() && Bgs[j].allFinite();
+            s.rotation_valid = s.rotation_valid && Rs[j].allFinite() &&
+                std::abs(Rs[j].determinant()-1) < .02 &&
+                (Rs[j].transpose()*Rs[j]-Matrix3d::Identity()).norm() < .02;
+        }
+    }
+    return s;
+}
+
+void Estimator::clearState(uint32_t reason, navbridge::ResetRequest request) {
+    std::lock_guard<std::mutex> lock(mBuf);
+    // Preserve requests that arrived after the processing thread consumed its
+    // Boolean latch. The existing reset still clears these same input queues.
+    request.merge(nav_pending_reset);
+    navbridge::ResetTrigger trigger;
+    trigger.host_ns = navbridge::monotonic_ns(); trigger.tracker_session = nav_tracker_session;
+    request.note(reason, trigger);
+    if (!request.reasons) request.note(navbridge::ResetUnspecified, trigger);
+    const bool actual_reset = nav_constructed;
+    const auto before = resetSnapshot(nav_constructed || reason == navbridge::ResetShutdown);
+    auto planned = before;
+    if (actual_reset) { planned.state = navbridge::State::Reinitializing; ++planned.generation; ++planned.resets; }
+    const uint64_t reset_id = ++nav_clear_sequence;
+    const auto first_line = navbridge::reset_event("before", reset_id, getpid(), actual_reset, request, before, planned, before);
+    std::fprintf(stderr, "%s\n", first_line.c_str()); std::fflush(stderr);
+    if (nav_constructed)
+        nav_health.reset();
+    nav_constructed = true;
+    nav_pose = navbridge::Pose{};
+    nav_header = navbridge::Header{};
+    nav_have_previous = false;
+    nav_solver_ok = false;
+    nav_reset_requested = false;
+    nav_pending_reset = navbridge::ResetRequest{};
+    nav_last_imu_t = nav_last_feature_t = nav_imu_gap = 0;
+    nav_last_imu_host = nav_last_feature_host = 0;
+    for (int i = 0; i <= WINDOW_SIZE; ++i)
+        Headers[i] = 0;
+    while (!accBuf.empty())
         accBuf.pop();
-    while(!gyrBuf.empty())
+    while (!gyrBuf.empty())
         gyrBuf.pop();
-    while(!featureBuf.empty())
-        featureBuf.pop();
+    while (!featureBuf.empty())
+        featureBuf.pop_front();
 
     prevTime = -1;
     curTime = 0;
@@ -46,8 +109,7 @@ void Estimator::clearState()
     inputImageCnt = 0;
     initFirstPoseFlag = false;
 
-    for (int i = 0; i < WINDOW_SIZE + 1; i++)
-    {
+    for (int i = 0; i < WINDOW_SIZE + 1; i++) {
         Rs[i].setIdentity();
         Ps[i].setZero();
         Vs[i].setZero();
@@ -57,25 +119,24 @@ void Estimator::clearState()
         linear_acceleration_buf[i].clear();
         angular_velocity_buf[i].clear();
 
-        if (pre_integrations[i] != nullptr)
-        {
+        if (pre_integrations[i] != nullptr) {
             delete pre_integrations[i];
         }
         pre_integrations[i] = nullptr;
     }
 
-    for (int i = 0; i < NUM_OF_CAM; i++)
-    {
+    for (int i = 0; i < NUM_OF_CAM; i++) {
         tic[i] = Vector3d::Zero();
         ric[i] = Matrix3d::Identity();
     }
 
-    first_imu = false,
-    sum_of_back = 0;
+    first_imu = false, sum_of_back = 0;
     sum_of_front = 0;
     frame_count = 0;
     solver_flag = INITIAL;
     initial_timestamp = 0;
+    for (auto &item : all_image_frame)
+        delete item.second.pre_integration;
     all_image_frame.clear();
 
     if (tmp_pre_integration != nullptr)
@@ -91,17 +152,18 @@ void Estimator::clearState()
 
     failure_occur = 0;
 
-    //mProcess.unlock();
+    const auto after = resetSnapshot(true);
+    const auto last_line = navbridge::reset_event("after", reset_id, getpid(), actual_reset, request, before, after, after);
+    std::fprintf(stderr, "%s\n", last_line.c_str()); std::fflush(stderr);
+    // mProcess.unlock();
 }
 
-void Estimator::setParameter()
-{
-    //mProcess.lock();
-    for (int i = 0; i < NUM_OF_CAM; i++)
-    {
+void Estimator::setParameter() {
+    // mProcess.lock();
+    for (int i = 0; i < NUM_OF_CAM; i++) {
         tic[i] = TIC[i];
         ric[i] = RIC[i];
-        cout << " exitrinsic cam " << i << endl  << ric[i] << endl << tic[i].transpose() << endl;
+        cout << " exitrinsic cam " << i << endl << ric[i] << endl << tic[i].transpose() << endl;
     }
     f_manager.setRic(ric);
     ProjectionTwoFrameOneCamFactor::sqrt_info = FOCAL_LENGTH / 1.5 * Matrix2d::Identity();
@@ -112,32 +174,25 @@ void Estimator::setParameter()
     cout << "set g " << g.transpose() << endl;
 
     std::cout << "MULTIPLE_THREAD is " << MULTIPLE_THREAD << '\n';
-    if (MULTIPLE_THREAD && !initThreadFlag)
-    {
+    if (MULTIPLE_THREAD && !initThreadFlag) {
         initThreadFlag = true;
         processThread = std::thread(&Estimator::processMeasurements, this);
     }
-    //mProcess.unlock();
+    // mProcess.unlock();
 }
 
-void Estimator::changeSensorType(int use_imu, int use_stereo)
-{
+void Estimator::changeSensorType(int use_imu, int use_stereo) {
     bool restart = false;
-    //mProcess.lock();
-    if(!use_imu && !use_stereo)
+    // mProcess.lock();
+    if (!use_imu && !use_stereo)
         printf("at least use two sensors! \n");
-    else
-    {
-        if(USE_IMU != use_imu)
-        {
+    else {
+        if (USE_IMU != use_imu) {
             USE_IMU = use_imu;
-            if(USE_IMU)
-            {
+            if (USE_IMU) {
                 // reuse imu; restart system
                 restart = true;
-            }
-            else
-            {
+            } else {
                 if (last_marginalization_info != nullptr)
                     delete last_marginalization_info;
 
@@ -146,172 +201,366 @@ void Estimator::changeSensorType(int use_imu, int use_stereo)
                 last_marginalization_parameter_blocks.clear();
             }
         }
-        
+
         STEREO = use_stereo;
         printf("use imu %d use stereo %d\n", USE_IMU, STEREO);
     }
-    //mProcess.unlock();
-    if(restart)
-    {
-        clearState();
+    // mProcess.unlock();
+    if (restart) {
+        clearState(navbridge::ResetSensorChange);
         setParameter();
     }
 }
 
-void Estimator::inputImage(double t, const cv::Mat &_img, const cv::Mat &_img1)
-{
-}
+void Estimator::inputImage(double t, const cv::Mat &_img, const cv::Mat &_img1) {}
 
-void Estimator::inputIMU(double t, const Vector3d &linearAcceleration, const Vector3d &angularVelocity)
-{
-    mBuf.lock();
-    accBuf.push(make_pair(t, linearAcceleration));
-    gyrBuf.push(make_pair(t, angularVelocity));
-    //printf("input imu with time %f \n", t);
-    mBuf.unlock();
-
-    if (solver_flag == NON_LINEAR)
-    {
-        mPropagate.lock();
-        fastPredictIMU(t, linearAcceleration, angularVelocity);
-        //pubLatestOdometry(latest_P, latest_Q, latest_V, t);
-        mPropagate.unlock();
+void Estimator::inputTrackerStatus(const navbridge::Header &h) {
+    std::lock_guard<std::mutex> lock(mBuf);
+    if (nav_tracker_session &&
+        (nav_tracker_session != h.session || nav_tracker_generation != h.generation ||
+         nav_tracker_resets != h.resets)) {
+        nav_reset_requested = true;
+        const uint32_t reason = (nav_tracker_session != h.session ? navbridge::ResetTrackerSession : 0) |
+            (nav_tracker_generation != h.generation ? navbridge::ResetTrackerGeneration : 0) |
+            (nav_tracker_resets != h.resets ? navbridge::ResetTrackerCounter : 0);
+        navbridge::ResetTrigger trigger;
+        trigger.host_ns = navbridge::monotonic_ns(); trigger.capture_ns = h.capture_ns;
+        trigger.previous_tracker_session = nav_tracker_session; trigger.tracker_session = h.session;
+        nav_pending_reset.note(reason, trigger);
     }
+    nav_tracker_session = h.session;
+    nav_tracker_generation = h.generation;
+    nav_tracker_resets = h.resets;
+    nav_tracker_status_host = h.sent_ns;
+    nav_sensor_flags = h.flags;
 }
 
-void Estimator::inputFeature(double t, const map<int, vector<pair<int, Eigen::Matrix<double, 7, 1>>>> &featureFrame)
-{
-    mBuf.lock();
-    featureBuf.push(make_pair(t, featureFrame));
-    mBuf.unlock();
+void Estimator::inputIMU(double t, const Vector3d &a, const Vector3d &w,
+                         const navbridge::Header &h) {
+    {
+        std::lock_guard<std::mutex> lock(mBuf);
+        if (!std::isfinite(t) || !a.allFinite() || !w.allFinite() || t <= nav_last_imu_t) {
+            nav_reset_requested = true;
+            navbridge::ResetTrigger trigger;
+            trigger.host_ns = navbridge::monotonic_ns(); trigger.capture_ns = h.capture_ns;
+            trigger.sensor_s = t; trigger.interval_s = t-nav_last_imu_t; trigger.tracker_session = h.session;
+            nav_pending_reset.note((!std::isfinite(t) || !a.allFinite() || !w.allFinite() ? navbridge::ResetImuInvalid : 0) |
+                (t <= nav_last_imu_t ? navbridge::ResetImuTime : 0), trigger);
+            return;
+        }
+        nav_imu_gap = nav_last_imu_t ? t - nav_last_imu_t : 0;
+        if (nav_imu_gap > nav_health.limits.max_imu_gap_s) {
+            nav_reset_requested = true;
+            navbridge::ResetTrigger trigger;
+            trigger.host_ns = navbridge::monotonic_ns(); trigger.capture_ns = h.capture_ns;
+            trigger.sensor_s = t; trigger.interval_s = nav_imu_gap; trigger.tracker_session = h.session;
+            nav_pending_reset.note(navbridge::ResetImuGap, trigger);
+        }
+        if (accBuf.size() >= 800) {
+            nav_reset_requested = true;
+            navbridge::ResetTrigger trigger;
+            trigger.host_ns = navbridge::monotonic_ns(); trigger.capture_ns = h.capture_ns;
+            trigger.sensor_s = t; trigger.tracker_session = h.session;
+            nav_pending_reset.note(navbridge::ResetImuQueue, trigger);
+            return;
+        }
+        nav_last_imu_t = t;
+        nav_last_imu_host = h.capture_ns;
+        accBuf.emplace(t, a);
+        gyrBuf.emplace(t, w);
+    }
+    // Fast prediction was not published in this fork. Keep solver/prediction state
+    // on the processing thread, eliminating its race with nonlinear optimization.
+}
 
-    if(!MULTIPLE_THREAD) {
-        //auto start_ts = std::chrono::steady_clock::now();
+void Estimator::inputFeature(double t,
+                             const map<int, vector<pair<int, Eigen::Matrix<double, 7, 1>>>> &f,
+                             const navbridge::Header &h, const navbridge::Stats &stats) {
+    {
+        std::lock_guard<std::mutex> lock(mBuf);
+        if (!std::isfinite(t) || t <= nav_last_feature_t) {
+            nav_reset_requested = true;
+            navbridge::ResetTrigger trigger;
+            trigger.host_ns = navbridge::monotonic_ns(); trigger.capture_ns = h.capture_ns;
+            trigger.sensor_s = t; trigger.interval_s = t-nav_last_feature_t; trigger.tracker_session = h.session;
+            nav_pending_reset.note((!std::isfinite(t) ? navbridge::ResetImageInvalid : 0) |
+                (t <= nav_last_feature_t ? navbridge::ResetImageTime : 0), trigger);
+            return;
+        }
+        if (featureBuf.size() >= 8) {
+            nav_reset_requested = true;
+            navbridge::ResetTrigger trigger;
+            trigger.host_ns = navbridge::monotonic_ns(); trigger.capture_ns = h.capture_ns;
+            trigger.sensor_s = t; trigger.tracker_session = h.session;
+            nav_pending_reset.note(navbridge::ResetImageQueue, trigger);
+            return;
+        }
+        nav_last_feature_t = t;
+        nav_last_feature_host = h.capture_ns;
+        featureBuf.push_back({t, f, h, stats, navbridge::monotonic_ns()});
+    }
+    if (!MULTIPLE_THREAD)
         processMeasurements();
-        //cout << "processMeasurements " << std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start_ts).count() << "ms \n";
-    }
 }
 
-
-bool Estimator::getIMUInterval(double t0, double t1, vector<pair<double, Eigen::Vector3d>> &accVector, 
-                                vector<pair<double, Eigen::Vector3d>> &gyrVector)
-{
-    if(accBuf.empty())
-    {
-        printf("not receive imu\n");
+bool Estimator::getIMUInterval(double t0, double t1, vector<pair<double, Eigen::Vector3d>> &a,
+                               vector<pair<double, Eigen::Vector3d>> &w) {
+    // Caller holds mBuf. Retain the first sample at/after the interval endpoint.
+    if (accBuf.empty() || gyrBuf.size() != accBuf.size() || t1 > accBuf.back().first || t1 <= t0)
         return false;
+    while (accBuf.size() > 1 && accBuf.front().first <= t0) {
+        accBuf.pop();
+        gyrBuf.pop();
     }
-    //printf("get imu from %f %f\n", t0, t1);
-    //printf("imu fornt time %f   imu end time %f\n", accBuf.front().first, accBuf.back().first);
-    if(t1 <= accBuf.back().first)
-    {
-        while (accBuf.front().first <= t0)
-        {
-            accBuf.pop();
-            gyrBuf.pop();
-        }
-        while (accBuf.front().first < t1)
-        {
-            accVector.push_back(accBuf.front());
-            accBuf.pop();
-            gyrVector.push_back(gyrBuf.front());
-            gyrBuf.pop();
-        }
-        accVector.push_back(accBuf.front());
-        gyrVector.push_back(gyrBuf.front());
+    while (accBuf.size() > 1 && accBuf.front().first < t1) {
+        a.push_back(accBuf.front());
+        w.push_back(gyrBuf.front());
+        accBuf.pop();
+        gyrBuf.pop();
     }
-    else
-    {
-        printf("wait for imu\n");
+    if (accBuf.empty())
         return false;
-    }
+    a.push_back(accBuf.front());
+    w.push_back(gyrBuf.front());
     return true;
 }
 
-bool Estimator::IMUAvailable(double t)
-{
-    if(!accBuf.empty() && t <= accBuf.back().first)
-        return true;
-    else
-        return false;
+bool Estimator::IMUAvailable(double t) {
+    std::lock_guard<std::mutex> lock(mBuf);
+    return !accBuf.empty() && t <= accBuf.back().first;
 }
 
-void Estimator::processMeasurements()
-{
-    static unsigned int ccc = 0;
-    unsigned int wait_imu_c = 0;
-    while (gogogo)
-    {
-        //printf("process measurments\n");
-        pair<double, map<int, vector<pair<int, Eigen::Matrix<double, 7, 1> > > > > feature;
-        vector<pair<double, Eigen::Vector3d>> accVector, gyrVector;
-        if(!featureBuf.empty())
+void Estimator::processMeasurements() {
+    uint64_t last_status = 0, last_pipeline_report = 0, coalesced_frames = 0;
+    while (gogogo) {
+        FeatureMeasurement feature;
+        vector<pair<double, Eigen::Vector3d>> a, w;
+        bool have = false, reset = false, sensors = false;
+        navbridge::ResetRequest reset_request;
+        double imu_gap = 0;
+        uint64_t now = 0;
         {
-            feature = featureBuf.front();
-            curTime = feature.first + td;
-            while(gogogo)
-            {
-                if ((!USE_IMU  || IMUAvailable(feature.first + td))) {
-                    wait_imu_c = 0;
-                    break;
-                } else {
-                    if (!MULTIPLE_THREAD) return;
-                    printf("wait for imu, count=%d, td=%f\n", ++wait_imu_c, td);
-                    std::this_thread::sleep_for(1ms);
+            std::lock_guard<std::mutex> lock(mBuf);
+            now = navbridge::monotonic_ns();
+            reset = nav_reset_requested;
+            nav_reset_requested = false;
+            reset_request = nav_pending_reset;
+            nav_pending_reset = navbridge::ResetRequest{};
+            imu_gap = nav_imu_gap;
+            sensors = navbridge::timestamp_recent(now, nav_last_imu_host,
+                          uint64_t(nav_health.limits.max_imu_gap_s * 2e9)) &&
+                      navbridge::timestamp_recent(now, nav_last_feature_host,
+                          uint64_t(nav_health.limits.max_age_s * 1e9)) &&
+                      navbridge::timestamp_recent(now, nav_tracker_status_host, 300000000) &&
+                      (nav_sensor_flags & (navbridge::CameraOK | navbridge::ImuOK)) ==
+                          (navbridge::CameraOK | navbridge::ImuOK);
+            if (!reset && !featureBuf.empty()) {
+                // Prefer the newest eligible frame when processing falls behind.
+                // Never skip IMU: getIMUInterval below still integrates from the
+                // last processed time through the chosen frame's endpoint.
+                size_t selected = 0;
+                if (solver_flag == NON_LINEAR && prevTime >= 0 && nav_header.sensor_ns) {
+                    for (size_t i = 1; i < featureBuf.size(); ++i) {
+                        const auto &candidate = featureBuf[i];
+                        if (navbridge::select_recent_feature(candidate.header, nav_header, now,
+                                uint64_t(nav_health.limits.max_age_s*1e9),
+                                uint64_t(nav_health.limits.max_feature_gap_s*1e9),
+                                !USE_IMU || (!accBuf.empty() && accBuf.back().first >= candidate.t+td)))
+                            selected = i;
+                    }
+                }
+                for (size_t i = 0; i < selected; ++i) { featureBuf.pop_front(); ++coalesced_frames; }
+                const auto &f = featureBuf.front();
+                if (f.header.capture_ns > now ||
+                    now - f.header.capture_ns > uint64_t(nav_health.limits.max_age_s * 1e9)) {
+                    if (solver_flag == NON_LINEAR) {
+                        navbridge::ResetTrigger trigger;
+                        trigger.host_ns = now; trigger.capture_ns = f.header.capture_ns;
+                        trigger.sensor_s = f.t; trigger.tracker_session = f.header.session;
+                        reset_request.note(f.header.capture_ns > now ? navbridge::ResetImageFuture : navbridge::ResetImageStale, trigger);
+                    }
+                    featureBuf.pop_front();
+                    reset = solver_flag == NON_LINEAR;
+                } else if (!USE_IMU || (!accBuf.empty() && accBuf.back().first >= f.t + td)) {
+                    feature = f;
+                    featureBuf.pop_front();
+                    curTime = feature.t + td;
+                    if (prevTime < 0 && !accBuf.empty())
+                        prevTime = std::min(curTime, accBuf.front().first);
+                    have = !USE_IMU || getIMUInterval(prevTime, curTime, a, w);
                 }
             }
-
-            std::chrono::time_point<std::chrono::steady_clock> start_ts;
-            ccc++;
-            if (ccc > 60) start_ts = std::chrono::steady_clock::now();
-
-            mBuf.lock();
-            if(USE_IMU)
-                getIMUInterval(prevTime, curTime, accVector, gyrVector);
-
-            featureBuf.pop();
-            mBuf.unlock();
-
-            if(USE_IMU)
-            {
-                if(!initFirstPoseFlag)
-                    initFirstIMUPose(accVector);
-                for(size_t i = 0; i < accVector.size(); i++)
-                {
-                    double dt;
-                    if(i == 0)
-                        dt = accVector[i].first - prevTime;
-                    else if (i == accVector.size() - 1)
-                        dt = curTime - accVector[i - 1].first;
-                    else
-                        dt = accVector[i].first - accVector[i - 1].first;
-                    processIMU(accVector[i].first, dt, accVector[i].second, gyrVector[i].second);
-                }
-            }
-            //mProcess.lock();
-            processImage(feature.second, feature.first);
-            prevTime = curTime;
-
-            //printStatistics(*this, 0);
-            if (ccc > 60) {
-                ccc = 0;
-                cout << "pose est cost " << std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start_ts).count() << " ms\n";
-            }
-
-            pubOdometry(*this);
-
-            //mProcess.unlock();
         }
-
-        if (MULTIPLE_THREAD) std::this_thread::sleep_for(1ms); else break;
+        if (reset) {
+            clearState(0, reset_request);
+            setParameter();
+            ROS_WARN("VINS estimator reset; OS is still running\n");
+            pubOdometry(*this);
+        } else if (have) {
+            nav_header = feature.header;
+            nav_stats = feature.stats;
+            nav_stats.imu_gap_s = std::max(nav_stats.imu_gap_s, imu_gap);
+            bool interval_ok = true;
+            navbridge::ResetTrigger integration_trigger;
+            integration_trigger.host_ns = navbridge::monotonic_ns();
+            integration_trigger.capture_ns = feature.header.capture_ns;
+            integration_trigger.sensor_s = feature.t; integration_trigger.tracker_session = feature.header.session;
+            if (USE_IMU) {
+                if (a.empty())
+                    interval_ok = false;
+                else {
+                    if (!initFirstPoseFlag)
+                        initFirstIMUPose(a);
+                    double previous = prevTime;
+                    for (size_t i = 0; i < a.size(); ++i) {
+                        const double end = std::min(curTime, a[i].first), dt = end - previous;
+                        if (dt < 0 || !std::isfinite(dt) || dt > nav_health.limits.max_imu_gap_s) {
+                            interval_ok = false;
+                            integration_trigger.sensor_s = a[i].first;
+                            integration_trigger.interval_s = dt;
+                            break;
+                        }
+                        if (dt > 0)
+                            processIMU(end, dt, a[i].second, w[i].second);
+                        previous = end;
+                    }
+                }
+            }
+            if (!interval_ok) {
+                navbridge::ResetRequest request;
+                request.note(navbridge::ResetIntegration, integration_trigger);
+                clearState(0, request);
+                setParameter();
+            } else {
+                const auto generation = nav_health.generation;
+                processImage(feature.features, feature.t);
+                if (generation == nav_health.generation) {
+                    prevTime = curTime;
+                    captureNavOutput();
+                }
+            }
+            pubOdometry(*this);
+            last_status = navbridge::monotonic_ns();
+            if (last_status-last_pipeline_report >= 1000000000ULL) {
+                last_pipeline_report = last_status;
+                std::fprintf(stderr,"VINS_PIPELINE sensor_ns=%llu coalesced=%llu enqueue_age_ms=%.3f queue_wait_ms=%.3f processing_ms=%.3f end_age_ms=%.3f\n",
+                    (unsigned long long)feature.header.sensor_ns, (unsigned long long)coalesced_frames,
+                    (int64_t(feature.enqueued_ns)-int64_t(feature.header.capture_ns))*1e-6,
+                    (int64_t(now)-int64_t(feature.enqueued_ns))*1e-6,
+                    (int64_t(last_status)-int64_t(now))*1e-6,
+                    (int64_t(last_status)-int64_t(feature.header.capture_ns))*1e-6);
+            }
+        } else if (now - last_status > 100000000) {
+            last_status = now;
+            const bool capture_recent = nav_header.sensor_ns &&
+                navbridge::timestamp_recent(now, nav_header.capture_ns,
+                    uint64_t(nav_health.limits.max_age_s * 1e9));
+            const auto action = nav_health.check_idle(now * 1e-9, sensors,
+                                                      solver_flag == NON_LINEAR, capture_recent);
+            if (action != navbridge::HealthMachine::IdleAction::None) {
+                nav_pose.state = nav_health.state;
+                nav_pose.quality = nav_pose.state == navbridge::State::Failed ? -1 : 0;
+                nav_pose.faults |= (!sensors ? navbridge::FaultSensorTime : 0) |
+                                   (!capture_recent ? navbridge::FaultCaptureTime : 0);
+                nav_header.flags &= ~uint32_t(navbridge::PoseValid);
+                pubOdometry(*this);
+                if (action == navbridge::HealthMachine::IdleAction::Reset) {
+                    clearState(navbridge::ResetIdleHealth);
+                    setParameter();
+                }
+            }
+        }
+        if (!MULTIPLE_THREAD)
+            break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
 }
 
-void Estimator::initFirstIMUPose(vector<pair<double, Eigen::Vector3d>> &accVector)
-{
+void Estimator::captureNavOutput() {
+    const int i = std::min(frame_count, WINDOW_SIZE);
+    const Eigen::Quaterniond q(Rs[i]);
+    nav_pose = navbridge::Pose{};
+    nav_pose.q = {{q.w(), q.x(), q.y(), q.z()}};
+    nav_pose.p = {{Ps[i].x(), Ps[i].y(), Ps[i].z()}};
+    nav_pose.v = {{Vs[i].x(), Vs[i].y(), Vs[i].z()}};
+    const Eigen::Vector3d omega = gyr_0 - Bgs[i];
+    nav_pose.omega = {{omega.x(), omega.y(), omega.z()}};
+    const uint64_t now = navbridge::monotonic_ns();
+    const bool finite = Rs[i].allFinite() && Ps[i].allFinite() && Vs[i].allFinite() &&
+                        omega.allFinite() && Bas[i].allFinite() && Bgs[i].allFinite() &&
+                        std::abs(Rs[i].determinant() - 1) < 0.02 &&
+                        (Rs[i].transpose() * Rs[i] - Matrix3d::Identity()).norm() < 0.02;
+    bool good = finite && nav_solver_ok && nav_residual_rms < nav_health.limits.max_residual_rms &&
+                int(nav_stats.tracked) >= nav_health.limits.min_features &&
+                int(nav_stats.stereo) >= nav_health.limits.min_stereo &&
+                nav_stats.survival >= nav_health.limits.min_survival &&
+                nav_stats.imu_gap_s <= nav_health.limits.max_imu_gap_s &&
+                nav_stats.image_hz >= 1 / nav_health.limits.max_feature_gap_s &&
+                Vs[i].norm() <= nav_health.limits.max_speed &&
+                omega.norm() <= nav_health.limits.max_gyro &&
+                Bas[i].norm() <= nav_health.limits.max_acc_bias &&
+                Bgs[i].norm() <= nav_health.limits.max_gyro_bias;
+    bool discontinuity = false;
+    if (nav_have_previous && finite && solver_flag == NON_LINEAR) {
+        const int64_t delta_ns = int64_t(nav_header.sensor_ns) - int64_t(nav_previous_header.sensor_ns);
+        const double dt = delta_ns * 1e-9;
+        // Match the scheduler's integer boundary exactly; 150 ms must not fail
+        // solely because binary floating conversion rounds it slightly upward.
+        if (delta_ns <= 0 || uint64_t(delta_ns) > uint64_t(nav_health.limits.max_feature_gap_s * 1e9))
+            good = false;
+        else
+            discontinuity =
+                navbridge::norm(navbridge::sub(
+                    navbridge::sub(nav_pose.p, nav_previous_pose.p),
+                    navbridge::scale(navbridge::add(nav_pose.v, nav_previous_pose.v), dt / 2))) >
+                    nav_health.limits.max_position_error ||
+                navbridge::norm(navbridge::sub(nav_pose.v, nav_previous_pose.v)) / dt >
+                    nav_health.limits.max_accel ||
+                navbridge::angle(nav_pose.q, nav_previous_pose.q) >
+                    nav_health.limits.max_attitude_step;
+    }
+    const bool capture_recent = navbridge::timestamp_recent(now, nav_header.capture_ns,
+        uint64_t(nav_health.limits.max_age_s * 1e9));
+    const bool sensors =
+        (nav_header.flags & (navbridge::CameraOK | navbridge::ImuOK | navbridge::ClockOK)) ==
+            (navbridge::CameraOK | navbridge::ImuOK | navbridge::ClockOK) &&
+        capture_recent;
+    const bool failed = nav_health.update(now * 1e-9, sensors, solver_flag == NON_LINEAR,
+                                          good && !discontinuity, !finite || discontinuity);
+    nav_pose.state = nav_health.state;
+    nav_pose.stats = nav_stats;
+    nav_pose.faults = (!sensors ? 1 : 0) | (!good ? 2 : 0) | (!finite ? 4 : 0) |
+                      (discontinuity ? 8 : 0) | (!nav_solver_ok ? 16 : 0) |
+                      (!capture_recent ? navbridge::FaultCaptureTime : 0);
+    if (finite && solver_flag == NON_LINEAR) {
+        nav_previous_pose = nav_pose;
+        nav_previous_header = nav_header;
+        nav_have_previous = true;
+    }
+    if (nav_pose.state == navbridge::State::Healthy) {
+        nav_header.flags |= navbridge::PoseValid;
+        nav_pose.quality = int8_t(
+            std::max(1, std::min(100, int(50 + 50 * std::min(1.0, double(nav_stats.stereo) / 40) *
+                                                   nav_stats.survival))));
+    } else {
+        nav_header.flags &= ~uint32_t(navbridge::PoseValid);
+        nav_pose.quality = failed ? -1 : 0;
+    }
+    if (failed) {
+        pubOdometry(*this);
+        clearState(navbridge::ResetPoseHealth |
+            (!finite ? navbridge::ResetPoseNumeric : 0) |
+            (discontinuity ? navbridge::ResetPoseJump : 0));
+        setParameter();
+    }
+}
+
+void Estimator::initFirstIMUPose(vector<pair<double, Eigen::Vector3d>> &accVector) {
     printf("init first imu pose\n");
+    if (accVector.empty())
+        return;
     initFirstPoseFlag = true;
-    //return;
+    // return;
     Eigen::Vector3d averAcc(0, 0, 0);
     int n = (int)accVector.size();
     for(size_t i = 0; i < accVector.size(); i++)
@@ -339,6 +588,7 @@ void Estimator::initFirstPose(Eigen::Vector3d p, Eigen::Matrix3d r)
 
 void Estimator::processIMU(double t, double dt, const Vector3d &linear_acceleration, const Vector3d &angular_velocity)
 {
+    if(!std::isfinite(dt)||dt<=0||dt>nav_health.limits.max_imu_gap_s)return;
     if (!first_imu)
     {
         first_imu = true;
@@ -516,9 +766,9 @@ void Estimator::processImage(const map<int, vector<pair<int, Eigen::Matrix<doubl
         {
             ROS_WARN("failure detection!");
             failure_occur = 1;
-            clearState();
+            clearState(navbridge::ResetWindowNumeric);
             setParameter();
-            ROS_WARN("system reboot!");
+            ROS_WARN("VINS estimator reinitializing; OS is still running\n");
             return;
         }
 
@@ -912,58 +1162,23 @@ void Estimator::double2vector()
 
 }
 
-bool Estimator::failureDetection()
-{
-    return false;
-    if (f_manager.last_track_num < 2)
-    {
-        ROS_INFO(" little feature %d", f_manager.last_track_num);
-        //return true;
-    }
-    if (Bas[WINDOW_SIZE].norm() > 2.5)
-    {
-        ROS_INFO(" big IMU acc bias estimation %f", Bas[WINDOW_SIZE].norm());
-        return true;
-    }
-    if (Bgs[WINDOW_SIZE].norm() > 1.0)
-    {
-        ROS_INFO(" big IMU gyr bias estimation %f", Bgs[WINDOW_SIZE].norm());
-        return true;
-    }
-    /*
-    if (tic(0) > 1)
-    {
-        ROS_INFO(" big extri param estimation %d", tic(0) > 1);
-        return true;
-    }
-    */
-    Vector3d tmp_P = Ps[WINDOW_SIZE];
-    if ((tmp_P - last_P).norm() > 5)
-    {
-        //ROS_INFO(" big translation");
-        //return true;
-    }
-    if (abs(tmp_P.z() - last_P.z()) > 1)
-    {
-        //ROS_INFO(" big z translation");
-        //return true; 
-    }
-    Matrix3d tmp_R = Rs[WINDOW_SIZE];
-    Matrix3d delta_R = tmp_R.transpose() * last_R;
-    Quaterniond delta_Q(delta_R);
-    double delta_angle;
-    delta_angle = acos(delta_Q.w()) * 2.0 / 3.14 * 180.0;
-    if (delta_angle > 50)
-    {
-        ROS_INFO(" big delta_angle ");
-        //return true;
-    }
+bool Estimator::failureDetection() {
+    // Hard numeric failure stops before marginalization/sliding can publish it.
+    // Tracking, bias and solver failures use configurable time hysteresis in
+    // captureNavOutput; do not revive the old one-frame thresholds.
+    for (int i = 0; i <= frame_count; ++i)
+        if (!Rs[i].allFinite() || !Ps[i].allFinite() || !Vs[i].allFinite() || !Bas[i].allFinite() ||
+            !Bgs[i].allFinite())
+            return true;
     return false;
 }
 
 void Estimator::optimization()
 {
     TicToc t_whole, t_prepare;
+    static navbridge::SolverDiagnosticSampler diagnostic_sampler(navbridge::solver_diagnostics_enabled());
+    const bool diagnostic_sample = diagnostic_sampler.due(navbridge::monotonic_ns());
+    navbridge::DiagnosticResidualGroup diagnostic_visual, diagnostic_imu, diagnostic_prior;
     vector2double();
 
     ceres::Problem problem;
@@ -1006,8 +1221,9 @@ void Estimator::optimization()
     {
         // construct new marginlization_factor
         MarginalizationFactor *marginalization_factor = new MarginalizationFactor(last_marginalization_info);
-        problem.AddResidualBlock(marginalization_factor, NULL,
+        const auto diagnostic_id = problem.AddResidualBlock(marginalization_factor, NULL,
                                  last_marginalization_parameter_blocks);
+        if (diagnostic_sample) diagnostic_prior.add(diagnostic_id);
     }
     if(USE_IMU)
     {
@@ -1017,7 +1233,8 @@ void Estimator::optimization()
             if (pre_integrations[j]->sum_dt > 10.0)
                 continue;
             IMUFactor* imu_factor = new IMUFactor(pre_integrations[j]);
-            problem.AddResidualBlock(imu_factor, NULL, para_Pose[i], para_SpeedBias[i], para_Pose[j], para_SpeedBias[j]);
+            const auto diagnostic_id = problem.AddResidualBlock(imu_factor, NULL, para_Pose[i], para_SpeedBias[i], para_Pose[j], para_SpeedBias[j]);
+            if (diagnostic_sample) diagnostic_imu.add(diagnostic_id);
         }
     }
 
@@ -1043,7 +1260,8 @@ void Estimator::optimization()
                 Vector3d pts_j = it_per_frame.point;
                 ProjectionTwoFrameOneCamFactor *f_td = new ProjectionTwoFrameOneCamFactor(pts_i, pts_j, it_per_id.feature_per_frame[0].velocity, it_per_frame.velocity,
                                                                  it_per_id.feature_per_frame[0].cur_td, it_per_frame.cur_td);
-                problem.AddResidualBlock(f_td, loss_function, para_Pose[imu_i], para_Pose[imu_j], para_Ex_Pose[0], para_Feature[feature_index], para_Td[0]);
+                const auto diagnostic_id = problem.AddResidualBlock(f_td, loss_function, para_Pose[imu_i], para_Pose[imu_j], para_Ex_Pose[0], para_Feature[feature_index], para_Td[0]);
+                if (diagnostic_sample) diagnostic_visual.add(diagnostic_id);
             }
 
             if(STEREO && it_per_frame.is_stereo)
@@ -1053,13 +1271,15 @@ void Estimator::optimization()
                 {
                     ProjectionTwoFrameTwoCamFactor *f = new ProjectionTwoFrameTwoCamFactor(pts_i, pts_j_right, it_per_id.feature_per_frame[0].velocity, it_per_frame.velocityRight,
                                                                  it_per_id.feature_per_frame[0].cur_td, it_per_frame.cur_td);
-                    problem.AddResidualBlock(f, loss_function, para_Pose[imu_i], para_Pose[imu_j], para_Ex_Pose[0], para_Ex_Pose[1], para_Feature[feature_index], para_Td[0]);
+                    const auto diagnostic_id = problem.AddResidualBlock(f, loss_function, para_Pose[imu_i], para_Pose[imu_j], para_Ex_Pose[0], para_Ex_Pose[1], para_Feature[feature_index], para_Td[0]);
+                    if (diagnostic_sample) diagnostic_visual.add(diagnostic_id);
                 }
                 else
                 {
                     ProjectionOneFrameTwoCamFactor *f = new ProjectionOneFrameTwoCamFactor(pts_i, pts_j_right, it_per_id.feature_per_frame[0].velocity, it_per_frame.velocityRight,
                                                                  it_per_id.feature_per_frame[0].cur_td, it_per_frame.cur_td);
-                    problem.AddResidualBlock(f, loss_function, para_Ex_Pose[0], para_Ex_Pose[1], para_Feature[feature_index], para_Td[0]);
+                    const auto diagnostic_id = problem.AddResidualBlock(f, loss_function, para_Ex_Pose[0], para_Ex_Pose[1], para_Feature[feature_index], para_Td[0]);
+                    if (diagnostic_sample) diagnostic_visual.add(diagnostic_id);
                 }
                
             }
@@ -1073,7 +1293,7 @@ void Estimator::optimization()
     ceres::Solver::Options options;
 
     options.linear_solver_type = ceres::DENSE_SCHUR;
-    options.num_threads = 4;
+    options.num_threads = nav_solver_threads;
     options.trust_region_strategy_type = ceres::DOGLEG;
     options.max_num_iterations = NUM_ITERATIONS;
     //options.use_explicit_schur_complement = true;
@@ -1085,7 +1305,29 @@ void Estimator::optimization()
         options.max_solver_time_in_seconds = SOLVER_TIME;
     TicToc t_solver;
     ceres::Solver::Summary summary;
+    const uint64_t diagnostic_solve_start = diagnostic_sample ? navbridge::monotonic_ns() : 0;
     ceres::Solve(options, &problem, &summary);
+    nav_solver_ok=summary.IsSolutionUsable()&&std::isfinite(summary.final_cost)&&summary.num_residuals>0;
+    nav_residual_rms=nav_solver_ok?std::sqrt(2*summary.final_cost/summary.num_residuals):std::numeric_limits<double>::infinity();
+    if (diagnostic_sample) {
+        try {
+            const uint64_t diagnostic_start = navbridge::monotonic_ns();
+            navbridge::SolverDiagnosticContext context;
+            context.host_ns = diagnostic_start; context.sensor_ns = nav_header.sensor_ns;
+            context.capture_ns = nav_header.capture_ns; context.tracker_session = nav_tracker_session;
+            context.generation = nav_health.generation;
+            context.state_before_health_update = int(nav_health.state);
+            context.residual_limit = nav_health.limits.max_residual_rms;
+            const auto event = navbridge::solver_diagnostic_event(problem, diagnostic_visual,
+                diagnostic_imu, diagnostic_prior, options, summary, context,
+                double(diagnostic_start-diagnostic_solve_start)*1e-9, diagnostic_start*1e-9,
+                []() { return navbridge::monotonic_ns()*1e-9; });
+            std::fprintf(stderr, "%s\n", event.c_str());
+        } catch (...) {
+            std::fprintf(stderr, "VINS_SOLVER_DIAGNOSTIC_ERROR observation unavailable\n");
+        }
+    }
+    if(!nav_solver_ok)return;
     //cout << summary.BriefReport() << endl;
     ROS_DEBUG("Iterations : %d", static_cast<int>(summary.iterations.size()));
     //printf("solver costs: %f \n", t_solver.toc());
@@ -1093,26 +1335,26 @@ void Estimator::optimization()
     double2vector();
     //printf("frame_count: %d \n", frame_count);
 
-    if(frame_count < WINDOW_SIZE)
+    if (frame_count < WINDOW_SIZE)
         return;
-    
+
     TicToc t_whole_marginalization;
-    if (marginalization_flag == MARGIN_OLD)
-    {
+    if (marginalization_flag == MARGIN_OLD) {
         MarginalizationInfo *marginalization_info = new MarginalizationInfo();
+        marginalization_info->thread_count = nav_solver_threads;
         vector2double();
 
-        if (last_marginalization_info && last_marginalization_info->valid)
-        {
+        if (last_marginalization_info && last_marginalization_info->valid) {
             vector<int> drop_set;
-            for (int i = 0; i < static_cast<int>(last_marginalization_parameter_blocks.size()); i++)
-            {
+            for (int i = 0; i < static_cast<int>(last_marginalization_parameter_blocks.size());
+                 i++) {
                 if (last_marginalization_parameter_blocks[i] == para_Pose[0] ||
                     last_marginalization_parameter_blocks[i] == para_SpeedBias[0])
                     drop_set.push_back(i);
             }
             // construct new marginlization_factor
-            MarginalizationFactor *marginalization_factor = new MarginalizationFactor(last_marginalization_info);
+            MarginalizationFactor *marginalization_factor =
+                new MarginalizationFactor(last_marginalization_info);
             ResidualBlockInfo *residual_block_info = new ResidualBlockInfo(marginalization_factor, NULL,
                                                                            last_marginalization_parameter_blocks,
                                                                            drop_set);
@@ -1187,6 +1429,11 @@ void Estimator::optimization()
         }
 
         TicToc t_pre_margin;
+        for (const auto &block : marginalization_info->parameter_block_size) {
+            auto address = reinterpret_cast<double *>(block.first);
+            if (problem.HasParameterBlock(address) && problem.IsParameterBlockConstant(address))
+                marginalization_info->setParameterBlockConstant(address);
+        }
         marginalization_info->preMarginalize();
         ROS_DEBUG("pre marginalization %f ms", t_pre_margin.toc());
         
@@ -1212,15 +1459,14 @@ void Estimator::optimization()
             delete last_marginalization_info;
         last_marginalization_info = marginalization_info;
         last_marginalization_parameter_blocks = parameter_blocks;
-        
-    }
-    else
-    {
+
+    } else {
         if (last_marginalization_info &&
             std::count(std::begin(last_marginalization_parameter_blocks), std::end(last_marginalization_parameter_blocks), para_Pose[WINDOW_SIZE - 1]))
         {
 
             MarginalizationInfo *marginalization_info = new MarginalizationInfo();
+        marginalization_info->thread_count = nav_solver_threads;
             vector2double();
             if (last_marginalization_info && last_marginalization_info->valid)
             {
@@ -1242,7 +1488,12 @@ void Estimator::optimization()
 
             TicToc t_pre_margin;
             ROS_DEBUG("begin marginalization");
-            marginalization_info->preMarginalize();
+            for (const auto &block : marginalization_info->parameter_block_size) {
+            auto address = reinterpret_cast<double *>(block.first);
+            if (problem.HasParameterBlock(address) && problem.IsParameterBlockConstant(address))
+                marginalization_info->setParameterBlockConstant(address);
+        }
+        marginalization_info->preMarginalize();
             ROS_DEBUG("end pre marginalization, %f ms", t_pre_margin.toc());
 
             TicToc t_margin;
@@ -1332,20 +1583,19 @@ void Estimator::slideWindow()
                 angular_velocity_buf[WINDOW_SIZE].clear();
             }
 
-            if (true || solver_flag == INITIAL)
-            {
+            if (true || solver_flag == INITIAL) {
                 map<double, ImageFrame>::iterator it_0;
                 it_0 = all_image_frame.find(t_0);
-                delete it_0->second.pre_integration;
-                all_image_frame.erase(all_image_frame.begin(), it_0);
+                if (it_0 != all_image_frame.end()) {
+                    for (auto it = all_image_frame.begin(); it != std::next(it_0); ++it)
+                        delete it->second.pre_integration;
+                    all_image_frame.erase(all_image_frame.begin(), std::next(it_0));
+                }
             }
             slideWindowOld();
         }
-    }
-    else
-    {
-        if (frame_count == WINDOW_SIZE)
-        {
+    } else {
+        if (frame_count == WINDOW_SIZE) {
             Headers[frame_count - 1] = Headers[frame_count];
             Ps[frame_count - 1] = Ps[frame_count];
             Rs[frame_count - 1] = Rs[frame_count];
@@ -1496,6 +1746,7 @@ void Estimator::outliersRejection(set<int> &removeIndex)
 void Estimator::fastPredictIMU(double t, Eigen::Vector3d linear_acceleration, Eigen::Vector3d angular_velocity)
 {
     double dt = t - latest_time;
+    if(!std::isfinite(dt)||dt<=0||dt>nav_health.limits.max_imu_gap_s)return;
     latest_time = t;
     Eigen::Vector3d un_acc_0 = latest_Q * (latest_acc_0 - latest_Ba) - g;
     Eigen::Vector3d un_gyr = 0.5 * (latest_gyr_0 + angular_velocity) - latest_Bg;

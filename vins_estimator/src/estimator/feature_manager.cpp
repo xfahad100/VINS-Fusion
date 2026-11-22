@@ -75,6 +75,15 @@ bool FeatureManager::addFeatureCheckParallax(int frame_count, const map<int, vec
             return it.feature_id == feature_id;
                           });
 
+        // Packet filtering can temporarily remove a stereo observation while
+        // the SDK keeps the left ID alive. Our observation vector has no frame
+        // indices: appending across that gap would attach it to the wrong pose.
+        // Start a new feature segment; do not reset the estimator or its frame.
+        if (it != feature.end() && it->endFrame() != frame_count - 1)
+        {
+            feature.erase(it);
+            it = feature.end();
+        }
         if (it == feature.end())
         {
             feature.push_back(FeaturePerId(feature_id, frame_count));

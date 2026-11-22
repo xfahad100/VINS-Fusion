@@ -12,5 +12,5 @@
 #include "../estimator/estimator.h"
 #include "../estimator/parameters.h"
 
-void registerPub();
+void registerPub(const std::string& path = "/tmp/chobits_server");
 void pubOdometry(const Estimator &estimator);

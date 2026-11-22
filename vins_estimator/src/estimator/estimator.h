@@ -1,41 +1,46 @@
 /*******************************************************
  * Copyright (C) 2019, Aerial Robotics Group, Hong Kong University of Science and Technology
- * 
+ *
  * This file is part of VINS.
- * 
+ *
  * Licensed under the GNU General Public License v3.0;
  * you may not use this file except in compliance with the License.
  *******************************************************/
 
 #pragma once
- 
-#include <thread>
-#include <mutex>
+
+#include "navbridge/health.hpp"
+#include "navbridge/math.hpp"
+#include "navbridge/posix.hpp"
+#include "navbridge/reset_diagnostics.hpp"
+#include <atomic>
 #include <ceres/ceres.h>
-#include <unordered_map>
-#include <queue>
-#include <opencv2/core/eigen.hpp>
 #include <eigen3/Eigen/Dense>
 #include <eigen3/Eigen/Geometry>
+#include <mutex>
+#include <opencv2/core/eigen.hpp>
+#include <queue>
+#include <deque>
+#include <thread>
+#include <unordered_map>
 
-#include "parameters.h"
-#include "feature_manager.h"
-#include "../utility/utility.h"
-#include "../utility/tic_toc.h"
-#include "../initial/solve_5pts.h"
-#include "../initial/initial_sfm.h"
-#include "../initial/initial_alignment.h"
-#include "../initial/initial_ex_rotation.h"
 #include "../factor/imu_factor.h"
-#include "../factor/pose_local_parameterization.h"
 #include "../factor/marginalization_factor.h"
+#include "../factor/pose_local_parameterization.h"
+#include "../factor/projectionOneFrameTwoCamFactor.h"
 #include "../factor/projectionTwoFrameOneCamFactor.h"
 #include "../factor/projectionTwoFrameTwoCamFactor.h"
-#include "../factor/projectionOneFrameTwoCamFactor.h"
 #include "../fake_ros.h"
+#include "../initial/initial_alignment.h"
+#include "../initial/initial_ex_rotation.h"
+#include "../initial/initial_sfm.h"
+#include "../initial/solve_5pts.h"
+#include "../utility/tic_toc.h"
+#include "../utility/utility.h"
+#include "feature_manager.h"
+#include "parameters.h"
 
-class Estimator
-{
+class Estimator {
   public:
     Estimator();
     ~Estimator();
@@ -43,16 +48,42 @@ class Estimator
 
     // interface
     void initFirstPose(Eigen::Vector3d p, Eigen::Matrix3d r);
-    void inputIMU(double t, const Vector3d &linearAcceleration, const Vector3d &angularVelocity);
-    void inputFeature(double t, const map<int, vector<pair<int, Eigen::Matrix<double, 7, 1>>>> &featureFrame);
+    void inputIMU(double t, const Vector3d &linearAcceleration, const Vector3d &angularVelocity,
+                  const navbridge::Header &header = navbridge::Header{});
+    void inputFeature(double t,
+                      const map<int, vector<pair<int, Eigen::Matrix<double, 7, 1>>>> &featureFrame,
+                      const navbridge::Header &header = navbridge::Header{},
+                      const navbridge::Stats &stats = navbridge::Stats{});
+    void inputTrackerStatus(const navbridge::Header &header);
+    navbridge::HealthMachine nav_health;
+    navbridge::Header nav_header;
+    navbridge::Stats nav_stats;
+    navbridge::Pose nav_pose;
+    bool nav_constructed = false, nav_reset_requested = false, nav_solver_ok = false;
+    navbridge::ResetRequest nav_pending_reset;
+    uint64_t nav_clear_sequence = 0;
+    int nav_solver_threads = 2;
+    double nav_residual_rms = 0, nav_last_imu_t = 0, nav_last_feature_t = 0, nav_imu_gap = 0;
+    uint64_t nav_last_imu_host = 0, nav_last_feature_host = 0, nav_tracker_status_host = 0,
+             nav_tracker_session = 0;
+    uint32_t nav_sensor_flags = 0;
+    uint32_t nav_tracker_generation = 0, nav_tracker_resets = 0;
+    navbridge::Header nav_previous_header;
+    navbridge::Pose nav_previous_pose;
+    bool nav_have_previous = false;
+    void captureNavOutput();
     void inputImage(double t, const cv::Mat &_img, const cv::Mat &_img1 = cv::Mat());
-    void processIMU(double t, double dt, const Vector3d &linear_acceleration, const Vector3d &angular_velocity);
-    void processImage(const map<int, vector<pair<int, Eigen::Matrix<double, 7, 1>>>> &image, const double header);
+    void processIMU(double t, double dt, const Vector3d &linear_acceleration,
+                    const Vector3d &angular_velocity);
+    void processImage(const map<int, vector<pair<int, Eigen::Matrix<double, 7, 1>>>> &image,
+                      const double header);
     void processMeasurements();
     void changeSensorType(int use_imu, int use_stereo);
 
     // internal
-    void clearState();
+    void clearState(uint32_t reason = navbridge::ResetUnspecified,
+                    navbridge::ResetRequest request = navbridge::ResetRequest{});
+    navbridge::ResetSnapshot resetSnapshot(bool initialized) const; // caller holds mBuf
     bool initialStructure();
     bool visualInitialAlign();
     bool relativePose(Matrix3d &relative_R, Vector3d &relative_T, int &l);
@@ -63,54 +94,54 @@ class Estimator
     void vector2double();
     void double2vector();
     bool failureDetection();
-    bool getIMUInterval(double t0, double t1, vector<pair<double, Eigen::Vector3d>> &accVector, 
-                                              vector<pair<double, Eigen::Vector3d>> &gyrVector);
+    bool getIMUInterval(double t0, double t1, vector<pair<double, Eigen::Vector3d>> &accVector,
+                        vector<pair<double, Eigen::Vector3d>> &gyrVector);
     void getPoseInWorldFrame(Eigen::Matrix4d &T);
     void getPoseInWorldFrame(int index, Eigen::Matrix4d &T);
     void outliersRejection(set<int> &removeIndex);
     double reprojectionError(Matrix3d &Ri, Vector3d &Pi, Matrix3d &rici, Vector3d &tici,
-                                     Matrix3d &Rj, Vector3d &Pj, Matrix3d &ricj, Vector3d &ticj, 
-                                     double depth, Vector3d &uvi, Vector3d &uvj);
+                             Matrix3d &Rj, Vector3d &Pj, Matrix3d &ricj, Vector3d &ticj,
+                             double depth, Vector3d &uvi, Vector3d &uvj);
     void updateLatestStates();
-    void fastPredictIMU(double t, Eigen::Vector3d linear_acceleration, Eigen::Vector3d angular_velocity);
+    void fastPredictIMU(double t, Eigen::Vector3d linear_acceleration,
+                        Eigen::Vector3d angular_velocity);
     bool IMUAvailable(double t);
     void initFirstIMUPose(vector<pair<double, Eigen::Vector3d>> &accVector);
 
-    enum SolverFlag
-    {
-        INITIAL,
-        NON_LINEAR
-    };
+    enum SolverFlag { INITIAL, NON_LINEAR };
 
-    enum MarginalizationFlag
-    {
-        MARGIN_OLD = 0,
-        MARGIN_SECOND_NEW = 1
-    };
+    enum MarginalizationFlag { MARGIN_OLD = 0, MARGIN_SECOND_NEW = 1 };
 
-    //std::mutex mProcess;
+    // std::mutex mProcess;
     std::mutex mBuf;
     std::mutex mPropagate;
     queue<pair<double, Eigen::Vector3d>> accBuf;
     queue<pair<double, Eigen::Vector3d>> gyrBuf;
-    queue<pair<double, map<int, vector<pair<int, Eigen::Matrix<double, 7, 1> > > > > > featureBuf;
+    struct FeatureMeasurement {
+        double t;
+        map<int, vector<pair<int, Eigen::Matrix<double, 7, 1>>>> features;
+        navbridge::Header header;
+        navbridge::Stats stats;
+        uint64_t enqueued_ns = 0;
+    };
+    std::deque<FeatureMeasurement> featureBuf;
     double prevTime, curTime;
     bool openExEstimation;
 
     std::thread processThread;
 
     SolverFlag solver_flag;
-    MarginalizationFlag  marginalization_flag;
+    MarginalizationFlag marginalization_flag;
     Vector3d g;
 
     Matrix3d ric[2];
     Vector3d tic[2];
 
-    Vector3d        Ps[(WINDOW_SIZE + 1)];
-    Vector3d        Vs[(WINDOW_SIZE + 1)];
-    Matrix3d        Rs[(WINDOW_SIZE + 1)];
-    Vector3d        Bas[(WINDOW_SIZE + 1)];
-    Vector3d        Bgs[(WINDOW_SIZE + 1)];
+    Vector3d Ps[(WINDOW_SIZE + 1)];
+    Vector3d Vs[(WINDOW_SIZE + 1)];
+    Matrix3d Rs[(WINDOW_SIZE + 1)];
+    Vector3d Bas[(WINDOW_SIZE + 1)];
+    Vector3d Bgs[(WINDOW_SIZE + 1)];
     double td;
 
     Matrix3d back_R0, last_R, last_R0;
@@ -140,7 +171,6 @@ class Estimator
     vector<Vector3d> margin_cloud;
     vector<Vector3d> key_poses;
     double initial_timestamp;
-
 
     double para_Pose[WINDOW_SIZE + 1][SIZE_POSE];
     double para_SpeedBias[WINDOW_SIZE + 1][SIZE_SPEEDBIAS];

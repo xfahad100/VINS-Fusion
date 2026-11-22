@@ -8,57 +8,95 @@
  *******************************************************/
 
 #include "visualization.h"
-#include <sys/types.h>
-#include <sys/socket.h>
-#include <sys/un.h>
+#include "navbridge/posix.hpp"
+#include "navbridge/math.hpp"
+#include <iostream>
 #include <netinet/in.h>
-#include <netinet/udp.h>
-#include <arpa/inet.h>
-#include <errno.h>
-
-static struct sockaddr_un chobits_addr, chobits_local_addr;
-static int chobits_sock;
+static int pose_socket = -1;
+static sockaddr_un pose_address{};
+static uint64_t session = 0, sequence = 0, send_errors = 0;
 extern int pub_sock;
-extern struct sockaddr_in pub_addr;
-
-void registerPub()
-{
-    memset(&chobits_addr, 0, sizeof(struct sockaddr_un));
-    chobits_addr.sun_family = AF_UNIX;
-    strcpy(chobits_addr.sun_path, "/tmp/chobits_server");
-    memset(&chobits_local_addr, 0, sizeof(struct sockaddr_un));
-    chobits_local_addr.sun_family = AF_UNIX;
-    strcpy(chobits_local_addr.sun_path, "/tmp/chobits_1234");
-    chobits_sock = socket(AF_UNIX, SOCK_DGRAM, 0);
-    unlink("/tmp/chobits_1234");
-    bind(chobits_sock, (struct sockaddr*)&chobits_local_addr, sizeof(chobits_local_addr));
+extern sockaddr_in pub_addr;
+extern std::mutex pub_address_mutex;
+void registerPub(const std::string &path) {
+    pose_socket = socket(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (pose_socket < 0)
+        throw std::runtime_error("pose socket");
+    pose_address = navbridge::unix_addr(path);
+    session = navbridge::new_session();
 }
-
-void pubOdometry(const Estimator &estimator)
-{
-    if (estimator.solver_flag == Estimator::SolverFlag::NON_LINEAR)
-    {
-        double px = estimator.Ps[WINDOW_SIZE].x();
-        double py = estimator.Ps[WINDOW_SIZE].y();
-        double pz = estimator.Ps[WINDOW_SIZE].z();
-        double vx = estimator.Vs[WINDOW_SIZE].x();
-        double vy = estimator.Vs[WINDOW_SIZE].y();
-        double vz = estimator.Vs[WINDOW_SIZE].z();
-
-        Eigen::Quaterniond q = Eigen::Quaterniond(estimator.Rs[WINDOW_SIZE]);
-        double qx = q.x();
-        double qy = q.y();
-        double qz = q.z();
-        double qw = q.w();
-
-        float chobits_msg[10] = { (float)qw, (float)qx, (float)qy, (float)qz, (float)px, (float)py, (float)pz, (float)vx, (float)vy, (float)vz };
-        sendto(chobits_sock, chobits_msg, sizeof(chobits_msg), 0, (struct sockaddr*)&chobits_addr, sizeof(chobits_addr));
-
-        if (pub_addr.sin_family == AF_INET) {
-            double odo_msg[] = {0, px, py, pz, qx, qy, qz, qw, vx, vy, vz};
-            if (sendto(pub_sock, odo_msg, sizeof(odo_msg), 0, (struct sockaddr*)&pub_addr, sizeof(pub_addr)) < 0) {
-                perror("sendto failed");
-            }
+void pubOdometry(const Estimator &e) {
+    auto h = e.nav_header;
+    auto p = e.nav_pose;
+    const auto now = navbridge::monotonic_ns();
+    h.kind = navbridge::Kind::Pose;
+    h.session = session;
+    h.sequence = ++sequence;
+    h.generation = e.nav_health.generation;
+    h.resets = e.nav_health.resets;
+    h.sent_ns = now;
+    // Only the current solved capture is a measurement. Status uses no old pose.
+    if (!(h.flags & navbridge::PoseValid) || p.state != navbridge::State::Healthy) {
+        const auto state = e.nav_health.state;
+        const auto stats = e.nav_stats;
+        const auto faults = p.faults;
+        p = navbridge::Pose{};
+        p.state = state;
+        p.stats = stats;
+        p.faults = faults;
+        p.quality = state == navbridge::State::Failed ? -1 : 0;
+        h.sensor_ns = 0;
+        h.capture_ns = now;
+        h.flags &= ~uint32_t(navbridge::PoseValid);
+    } else {
+        // td maps camera capture to the physical IMU state time in both clocks.
+        const int64_t offset = int64_t(e.td * 1e9);
+        h.sensor_ns = uint64_t(int64_t(h.sensor_ns) + offset);
+        h.capture_ns = uint64_t(int64_t(h.capture_ns) + offset);
+        if (h.capture_ns > now ||
+            now - h.capture_ns > uint64_t(e.nav_health.limits.max_age_s * 1e9)) {
+            h.flags &= ~uint32_t(navbridge::PoseValid);
+            p = navbridge::Pose{};
+            p.state = navbridge::State::Degraded;
+            p.stats = e.nav_stats;
+            p.faults = e.nav_pose.faults | navbridge::FaultCaptureTime;
+            h.sensor_ns = 0;
+            h.capture_ns = now;
         }
+    }
+    if (!navbridge::send_packet(pose_socket, pose_address, navbridge::encode(h, p)))
+        ++send_errors;
+    static int previous_state = -1;
+    static uint32_t previous_faults = ~uint32_t(0), previous_generation = ~uint32_t(0);
+    if (sequence % 100 == 0 || previous_state != int(p.state) ||
+        previous_faults != p.faults || previous_generation != h.generation) {
+        const double capture_age = e.nav_header.sensor_ns && e.nav_header.capture_ns ?
+            (int64_t(now) - int64_t(e.nav_header.capture_ns)) * 1e-9 : -1;
+        std::cout << "VINS NAV state=" << int(p.state) << " generation=" << h.generation
+                  << " quality=" << int(p.quality) << " faults=" << p.faults
+                  << " flags=" << h.flags << " resets=" << h.resets
+                  << " capture_age_s=" << capture_age
+                  << " stereo=" << e.nav_stats.stereo << " tracked=" << e.nav_stats.tracked
+                  << " survival=" << e.nav_stats.survival << " image_hz=" << e.nav_stats.image_hz
+                  << " imu_gap_s=" << e.nav_stats.imu_gap_s
+                  << " solver_ok=" << e.nav_solver_ok << " residual_rms=" << e.nav_residual_rms
+                  << " speed_mps=" << navbridge::norm(e.nav_pose.v)
+                  << " gyro_radps=" << navbridge::norm(e.nav_pose.omega)
+                  << " acc_bias=" << e.Bas[std::min(e.frame_count, WINDOW_SIZE)].norm()
+                  << " gyro_bias=" << e.Bgs[std::min(e.frame_count, WINDOW_SIZE)].norm()
+                  << " pose_ipc_errors=" << send_errors << std::endl;
+        previous_state = int(p.state); previous_faults = p.faults; previous_generation = h.generation;
+    }
+    // Retained legacy debug-only UDP interface, never used for ExternalNav.
+    sockaddr_in client{};
+    {
+        std::lock_guard<std::mutex> lock(pub_address_mutex);
+        client = pub_addr;
+    }
+    if ((h.flags & navbridge::PoseValid) && client.sin_family == AF_INET) {
+        double d[] = {0,      p.p[0], p.p[1], p.p[2], p.q[1], p.q[2],
+                      p.q[3], p.q[0], p.v[0], p.v[1], p.v[2]};
+        sendto(pub_sock, d, sizeof(d), MSG_DONTWAIT, reinterpret_cast<const sockaddr *>(&client),
+               sizeof(client));
     }
 }

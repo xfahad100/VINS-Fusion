@@ -8,6 +8,8 @@
  *******************************************************/
 
 #include "parameters.h"
+#include "navbridge/solver_diagnostics.hpp"
+#include <cstdio>
 
 double INIT_DEPTH;
 double MIN_PARALLAX;
@@ -140,4 +142,44 @@ void readParameters(std::string config_file)
     }
 
     fsSettings.release();
+    if (navbridge::solver_diagnostics_enabled()) {
+        try {
+            char *resolved = realpath(config_file.c_str(), nullptr);
+            const std::string resolved_path = resolved ? resolved : "unavailable";
+            std::free(resolved);
+            std::ostringstream out;
+            out.imbue(std::locale::classic()); out.precision(17);
+            out << "VINS_CALIBRATION {\"requested_file\":" << navbridge::diagnostic_string(config_file)
+                << ",\"resolved_file\":" << navbridge::diagnostic_string(resolved_path)
+                << ",\"use_imu\":" << USE_IMU << ",\"num_cameras\":" << NUM_OF_CAM
+                << ",\"estimate_extrinsic\":" << ESTIMATE_EXTRINSIC
+                << ",\"estimate_td\":" << ESTIMATE_TD << ",\"td_s\":";
+            navbridge::diagnostic_number(out,TD);
+            out << ",\"acc_n\":"; navbridge::diagnostic_number(out,ACC_N);
+            out << ",\"gyr_n\":"; navbridge::diagnostic_number(out,GYR_N);
+            out << ",\"acc_w\":"; navbridge::diagnostic_number(out,ACC_W);
+            out << ",\"gyr_w\":"; navbridge::diagnostic_number(out,GYR_W);
+            out << ",\"solver_time_s\":"; navbridge::diagnostic_number(out,SOLVER_TIME);
+            out << ",\"max_iterations\":" << NUM_ITERATIONS << ",\"cameras\":[";
+            for (size_t camera=0; camera<RIC.size(); ++camera) {
+                if (camera) out << ',';
+                out << "{\"index\":" << camera << ",\"T_input_imu_from_camera_metres\":[";
+                for (int row=0; row<4; ++row) {
+                    if (row) out << ',';
+                    out << '[';
+                    for (int col=0; col<4; ++col) {
+                        if (col) out << ',';
+                        navbridge::diagnostic_number(out,row==3 ? double(col==3) :
+                            (col==3 ? TIC[camera][row] : RIC[camera](row,col)));
+                    }
+                    out << ']';
+                }
+                out << "]}";
+            }
+            out << "]}";
+            std::fprintf(stderr,"%s\n",out.str().c_str());
+        } catch (...) {
+            std::fprintf(stderr,"VINS_CALIBRATION_DIAGNOSTIC_ERROR observation unavailable\n");
+        }
+    }
 }

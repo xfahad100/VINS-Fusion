@@ -9,152 +9,180 @@
  * Author: Qin Tong (qintonguav@gmail.com)
  *******************************************************/
 
-#include <stdio.h>
-#include <queue>
-#include <map>
-#include <thread>
-#include <mutex>
-#include <sys/socket.h>
-#include <sys/un.h>
-#include <poll.h>
-#include <signal.h>
-#include <netinet/in.h>
-#include <arpa/inet.h>
 #include "estimator/estimator.h"
 #include "estimator/parameters.h"
+#include "navbridge/config.hpp"
 #include "utility/visualization.h"
+#include <atomic>
+#include <csignal>
+#include <iostream>
+#include <netinet/in.h>
+#include <poll.h>
 
-#define IMU_SOCK_PATH "/tmp/chobits_imu"
-#define FEATURES_SOCK_PATH "/tmp/chobits_features"
-
-#define BUF_SZ 12*1024
-
-bool gogogo = true;
-double buf[BUF_SZ/sizeof(double)];
-int pub_sock = 0;
-struct sockaddr_in pub_addr;
-
-void sig_func(int sig) {}
-
-int main(int argc, char **argv)
-{
-    Estimator estimator;
-
-    struct pollfd pfds[3];
-    int imu_sock, features_sock;
-    struct sockaddr_un ipc_addr;
-    if ((imu_sock = socket(AF_UNIX, SOCK_DGRAM, 0)) < 0) {
-        return 1;
-    }
-    memset(&ipc_addr, 0, sizeof(ipc_addr));
-    ipc_addr.sun_family = AF_UNIX;
-    strcpy(ipc_addr.sun_path, IMU_SOCK_PATH);
-    unlink(IMU_SOCK_PATH);
-    if (bind(imu_sock, (const struct sockaddr *)&ipc_addr, sizeof(ipc_addr)) < 0) {
-        printf("bind local failed\n");
-        return 1;
-    }
-
-    if ((features_sock = socket(AF_UNIX, SOCK_DGRAM, 0)) < 0) {
-        return 1;
-    }
-    memset(&ipc_addr, 0, sizeof(ipc_addr));
-    ipc_addr.sun_family = AF_UNIX;
-    strcpy(ipc_addr.sun_path, FEATURES_SOCK_PATH);
-    unlink(FEATURES_SOCK_PATH);
-    if (bind(features_sock, (const struct sockaddr *)&ipc_addr, sizeof(ipc_addr)) < 0) {
-        printf("bind local failed\n");
-        return 1;
-    }
-
-    struct sockaddr_in srv_addr;
-    pub_sock = socket(AF_INET, SOCK_DGRAM, 0);
-    memset(&srv_addr, 0, sizeof(srv_addr));
-    srv_addr.sin_family = AF_INET;
-    srv_addr.sin_addr.s_addr = htonl(INADDR_ANY);
-    srv_addr.sin_port = htons(8800);
-    if (bind(pub_sock, (const struct sockaddr *)&srv_addr, sizeof(srv_addr)) < 0 ) {
-        perror("bind failed");
-    }
-    memset(&pub_addr, 0, sizeof(pub_addr));
-
-    pfds[0].fd= imu_sock;
-    pfds[0].events = POLLIN;
-    pfds[1].fd= features_sock;
-    pfds[1].events = POLLIN;
-    pfds[2].fd= pub_sock;
-    pfds[2].events = POLLIN;
-
-    signal(SIGINT, sig_func);
-
-    if(argc != 2)
-    {
-        printf("please intput: rosrun vins vins_node [config file] \n"
-               "for example: rosrun vins vins_node "
-               "~/catkin_ws/src/VINS-Fusion/config/euroc/euroc_stereo_imu_config.yaml \n");
-        return 1;
-    }
-
-    string config_file = argv[1];
-    printf("config_file: %s\n", argv[1]);
-
-    readParameters(config_file);
-    estimator.setParameter();
-
-#ifdef EIGEN_DONT_PARALLELIZE
-    ROS_DEBUG("EIGEN_DONT_PARALLELIZE");
-#endif
-
-    ROS_WARN("waiting for image and imu...");
-
-    registerPub();
-
-    map<int, vector<pair<int, Eigen::Matrix<double, 7, 1>>>> featureFrame;
-    Eigen::Matrix<double, 7, 1> xyz_uv_velocity;
-    while (true) {
-        if (poll(pfds, 3, -1) > 0) {
-            if (pfds[0].revents & POLLIN) {
-                if (recv(imu_sock, buf, BUF_SZ, 0) > 0) {
-                    Vector3d acc(buf[1], buf[2], buf[3]);
-                    Vector3d gyr(buf[4], buf[5], buf[6]);
-                    estimator.inputIMU(buf[0], acc, gyr);
-                }
-            }
-            if (pfds[1].revents & POLLIN) {
-                int len = recv(features_sock, buf, BUF_SZ, 0);
-                if (len > 0) {
-                    double* features_data = buf;
-                    int num = features_data[0];
-                    //printf("rcv %d bytes, %d features\n", len, num);
-                    double t = features_data[1];
-                    features_data += 2;
-                    featureFrame.clear();
-                    for (int i = 0; i < num; ++i) {
-                        int id = features_data[0];
-                        xyz_uv_velocity << features_data[1], features_data[2], 1, features_data[3], features_data[4], features_data[5], features_data[6];
-                        featureFrame[id].emplace_back(0,  xyz_uv_velocity);
-                        xyz_uv_velocity << features_data[7], features_data[8], 1, features_data[9], features_data[10], features_data[11], features_data[12];
-                        featureFrame[id].emplace_back(1,  xyz_uv_velocity);
-                        features_data += 13;
+std::atomic<bool> gogogo{true};
+int pub_sock = -1;
+struct sockaddr_in pub_addr{};
+std::mutex pub_address_mutex;
+static volatile sig_atomic_t stop_requested = 0;
+static void stop(int) { stop_requested = 1; }
+int main(int argc, char **argv) {
+    int imu_fd = -1, features_fd = -1, status_fd = -1;
+    std::string imu_path, feature_path, status_path;
+    try {
+        if (argc < 2 || argc > 3) {
+            std::cerr << "usage: vins_fusion oak_d.yaml [navigation.conf]\n";
+            return 1;
+        }
+        Estimator estimator;
+        readParameters(argv[1]);
+        if (!USE_IMU || !STEREO)
+            throw std::runtime_error("navigation bridge requires calibrated stereo plus IMU");
+        navbridge::Config c(argc == 3 ? argv[2] : "config/navigation.conf");
+        auto &l = estimator.nav_health.limits;
+        l.warmup_s = c.number("warmup_s", 2, 1, 30);
+        l.recovery_s = c.number("recovery_s", 2, 1, 30);
+        l.failure_s = c.number("failure_s", 2, 0.5, 10);
+        l.max_age_s = c.number("max_sensor_age_s", 0.2, 0.05, 0.25);
+        l.max_imu_gap_s = c.number("max_imu_gap_s", 0.025, 0.01, 0.05);
+        l.max_feature_gap_s = c.number("max_feature_gap_s", 0.15, 0.06, 0.25);
+        l.max_speed = c.number("max_speed_mps", 15, 1, 50);
+        l.max_accel = c.number("max_accel_mps2", 25, 1, 100);
+        l.max_gyro = c.number("max_gyro_radps", 8, 1, 30);
+        l.max_acc_bias = c.number("max_acc_bias_mps2", 2.5, 0.1, 5);
+        l.max_gyro_bias = c.number("max_gyro_bias_radps", 0.5, 0.01, 1);
+        l.max_position_error = c.number("max_position_prediction_error_m", 0.5, 0.05, 2);
+        l.max_attitude_step = c.number("max_attitude_step_deg", 28.6, 1, 90) * navbridge::pi / 180;
+        l.max_residual_rms = c.number("max_solver_residual_rms", 5, 0.1, 100);
+        l.min_features = int(c.number("min_features", 15, 5, 120));
+        l.min_stereo = int(c.number("min_stereo", 10, 5, 120));
+        l.min_survival = c.number("min_survival", 0.3, 0, 1);
+        estimator.nav_solver_threads = int(c.number("solver_threads", 2, 1, 4));
+        imu_path = c.text("imu_socket", "/tmp/chobits_imu");
+        feature_path = c.text("feature_socket", "/tmp/chobits_features");
+        status_path = c.text("tracking_socket", "/tmp/chobits_tracking");
+        const auto pose_path = c.text("pose_socket", "/tmp/chobits_server");
+        c.finish();
+        imu_fd = navbridge::bind_unix(imu_path);
+        features_fd = navbridge::bind_unix(feature_path);
+        status_fd = navbridge::bind_unix(status_path);
+        pub_sock = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+        sockaddr_in a{};
+        a.sin_family = AF_INET;
+        a.sin_addr.s_addr = htonl(INADDR_ANY);
+        a.sin_port = htons(8800);
+        if (pub_sock < 0 || bind(pub_sock, reinterpret_cast<sockaddr *>(&a), sizeof(a)))
+            throw std::runtime_error("debug UDP port 8800");
+        signal(SIGINT, stop);
+        signal(SIGTERM, stop);
+        registerPub(pose_path);
+        estimator.setParameter();
+        navbridge::StreamGuard guards[3];
+        uint64_t tracker_session = 0, rejected = 0, last_report = 0;
+        std::set<uint64_t> retired;
+        uint32_t tracker_generation = 0, tracker_resets = 0;
+        while (!stop_requested) {
+            pollfd fds[4] = {{imu_fd, POLLIN, 0},
+                             {features_fd, POLLIN, 0},
+                             {status_fd, POLLIN, 0},
+                             {pub_sock, POLLIN, 0}};
+            if (poll(fds, 4, 50) < 0 && errno != EINTR)
+                throw std::runtime_error("sensor poll");
+            for (int channel = 0; channel < 3; ++channel)
+                if (fds[channel].revents & POLLIN)
+                    for (int batch = 0; batch < 64; ++batch) {
+                        uint8_t data[navbridge::max_datagram];
+                        ssize_t n = navbridge::receive_packet(fds[channel].fd, data, sizeof(data));
+                        if (n < 0)
+                            break;
+                        navbridge::Packet p;
+                        std::string why;
+                        bool changed = false;
+                        const uint64_t now = navbridge::monotonic_ns();
+                        const auto expected = channel == 0
+                                                  ? navbridge::Kind::Imu
+                                                  : (channel == 1 ? navbridge::Kind::Features
+                                                                  : navbridge::Kind::TrackerStatus);
+                        if (n > ssize_t(sizeof(data)) ||
+                            !navbridge::decode(data, size_t(n), p, why) || p.h.kind != expected ||
+                            retired.count(p.h.session) ||
+                            !guards[channel].accept(p.h, now, uint64_t(l.max_age_s * 1e9), why,
+                                                    changed, channel == 2)) {
+                            ++rejected;
+                            continue;
+                        }
+                        if (tracker_session == p.h.session &&
+                            (p.h.generation < tracker_generation || p.h.resets < tracker_resets)) {
+                            ++rejected;
+                            continue;
+                        }
+                        if (tracker_session != p.h.session ||
+                            tracker_generation != p.h.generation || tracker_resets != p.h.resets) {
+                            if (tracker_session && tracker_session != p.h.session)
+                                retired.insert(tracker_session);
+                            tracker_session = p.h.session;
+                            tracker_generation = p.h.generation;
+                            tracker_resets = p.h.resets;
+                            auto status = p.h;
+                            status.flags = 0;
+                            estimator.inputTrackerStatus(status);
+                        }
+                        if (channel == 0) {
+                            const auto &x = p.imu;
+                            estimator.inputIMU(p.h.sensor_ns * 1e-9,
+                                               Vector3d(x.accel[0], x.accel[1], x.accel[2]),
+                                               Vector3d(x.gyro[0], x.gyro[1], x.gyro[2]), p.h);
+                        } else if (channel == 1) {
+                            map<int, vector<pair<int, Eigen::Matrix<double, 7, 1>>>> frame;
+                            for (const auto &fp : p.features.points) {
+                                Eigen::Matrix<double, 7, 1> x;
+                                x << fp.left[0], fp.left[1], 1, fp.left[2], fp.left[3], fp.left[4],
+                                    fp.left[5];
+                                frame[int(fp.id)].emplace_back(0, x);
+                                x << fp.right[0], fp.right[1], 1, fp.right[2], fp.right[3],
+                                    fp.right[4], fp.right[5];
+                                frame[int(fp.id)].emplace_back(1, x);
+                            }
+                            estimator.inputFeature(p.h.sensor_ns * 1e-9, frame, p.h,
+                                                   p.features.stats);
+                        } else
+                            estimator.inputTrackerStatus(p.h);
                     }
-                    estimator.inputFeature(t, featureFrame);
+            if (fds[3].revents & POLLIN) {
+                char request[8];
+                sockaddr_in client{};
+                socklen_t len = sizeof(client);
+                if (recvfrom(pub_sock, request, sizeof(request), MSG_DONTWAIT,
+                             reinterpret_cast<sockaddr *>(&client), &len) >= 0) {
+                    std::lock_guard<std::mutex> lock(pub_address_mutex);
+                    pub_addr = client;
                 }
             }
-            if (pfds[2].revents & POLLIN) {
-                socklen_t addrlen = sizeof(struct sockaddr_in);
-                if (recvfrom(pub_sock, buf, 8, 0, (struct sockaddr*)&pub_addr, &addrlen) > 0) {
-                    printf("debug client inc\n");
-                }
+            const auto now = navbridge::monotonic_ns();
+            if (now - last_report > 1000000000) {
+                last_report = now;
+                std::cout << "VINS IPC rejected=" << rejected
+                          << " tracker_session=" << tracker_session << '\n';
             }
-        } else break;
+        }
+        gogogo = false;
+    } catch (const std::exception &e) {
+        gogogo = false;
+        std::cerr << "VINS stopped: " << e.what() << '\n';
+        return 1;
     }
-
-    gogogo = false;
-
-    unlink(IMU_SOCK_PATH);
-    unlink(FEATURES_SOCK_PATH);
-
-    printf("bye\n");
-
+    if (imu_fd >= 0) {
+        close(imu_fd);
+        unlink(imu_path.c_str());
+    }
+    if (features_fd >= 0) {
+        close(features_fd);
+        unlink(feature_path.c_str());
+    }
+    if (status_fd >= 0) {
+        close(status_fd);
+        unlink(status_path.c_str());
+    }
+    if (pub_sock >= 0)
+        close(pub_sock);
     return 0;
 }

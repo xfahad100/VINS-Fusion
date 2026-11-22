@@ -34,7 +34,7 @@ body_T_cam1: !!opencv-matrix
 multiple_thread: 1
 
 #optimization parameters
-max_solver_time: 0.04  # max solver itration time (ms), to guarantee real time
+max_solver_time: 0.04  # seconds (Ceres max_solver_time_in_seconds)
 max_num_iterations: 8   # max solver itrations, to guarantee real time
 keyframe_parallax: 10.0 # keyframe selection threshold (pixel)
 
