@@ -12,6 +12,7 @@
 #include "estimator/estimator.h"
 #include "estimator/parameters.h"
 #include "navbridge/config.hpp"
+#include "navbridge/session_log.hpp"
 #include "utility/visualization.h"
 #include <atomic>
 #include <csignal>
@@ -23,8 +24,11 @@ std::atomic<bool> gogogo{true};
 int pub_sock = -1;
 struct sockaddr_in pub_addr{};
 std::mutex pub_address_mutex;
-static volatile sig_atomic_t stop_requested = 0;
-static void stop(int) { stop_requested = 1; }
+static volatile sig_atomic_t stop_requested = 0, stop_signal = 0;
+static void stop(int signal_number) {
+    stop_signal = signal_number;
+    stop_requested = 1;
+}
 int main(int argc, char **argv) {
     int imu_fd = -1, features_fd = -1, status_fd = -1;
     std::string imu_path, feature_path, status_path;
@@ -33,11 +37,15 @@ int main(int argc, char **argv) {
             std::cerr << "usage: vins_fusion oak_d.yaml [navigation.conf]\n";
             return 1;
         }
+        // The session log starts first so that every later message, including a failure to start, is recorded.
+        const char *const conf_path = argc == 3 ? argv[2] : "config/navigation.conf";
+        navbridge::Config c(conf_path);
+        navbridge::start_session_log("vins_fusion", navbridge::read_log_options(c));
+        navbridge::logf(navbridge::LogLevel::Info, "main", "starting: yaml=%s conf=%s", argv[1], conf_path);
         Estimator estimator;
         readParameters(argv[1]);
         if (!USE_IMU || !STEREO)
             throw std::runtime_error("navigation bridge requires calibrated stereo plus IMU");
-        navbridge::Config c(argc == 3 ? argv[2] : "config/navigation.conf");
         auto &l = estimator.nav_health.limits;
         l.warmup_s = c.number("warmup_s", 2, 1, 30);
         l.recovery_s = c.number("recovery_s", 2, 1, 30);
@@ -62,6 +70,12 @@ int main(int argc, char **argv) {
         status_path = c.text("tracking_socket", "/tmp/chobits_tracking");
         const auto pose_path = c.text("pose_socket", "/tmp/chobits_server");
         c.finish();
+        navbridge::logf(navbridge::LogLevel::Info, "main",
+                        "config ok: warmup_s=%.2f recovery_s=%.2f failure_s=%.2f max_sensor_age_s=%.3f max_imu_gap_s=%.3f "
+                        "max_feature_gap_s=%.3f solver_threads=%d imu=%s features=%s tracking=%s pose=%s",
+                        l.warmup_s, l.recovery_s, l.failure_s, l.max_age_s, l.max_imu_gap_s, l.max_feature_gap_s,
+                        estimator.nav_solver_threads, imu_path.c_str(), feature_path.c_str(), status_path.c_str(),
+                        pose_path.c_str());
         imu_fd = navbridge::bind_unix(imu_path);
         features_fd = navbridge::bind_unix(feature_path);
         status_fd = navbridge::bind_unix(status_path);
@@ -78,6 +92,7 @@ int main(int argc, char **argv) {
         estimator.setParameter();
         navbridge::StreamGuard guards[3];
         uint64_t tracker_session = 0, rejected = 0, last_report = 0;
+        uint64_t logged_rejected = 0, last_rejected_log = 0, last_alive_log = 0;
         std::set<uint64_t> retired;
         uint32_t tracker_generation = 0, tracker_resets = 0;
         while (!stop_requested) {
@@ -122,6 +137,10 @@ int main(int argc, char **argv) {
                             tracker_session = p.h.session;
                             tracker_generation = p.h.generation;
                             tracker_resets = p.h.resets;
+                            navbridge::logf(navbridge::LogLevel::Info, "ipc", "tracker session=%llu generation=%u resets=%u",
+                                            static_cast<unsigned long long>(tracker_session),
+                                            static_cast<unsigned>(tracker_generation),
+                                            static_cast<unsigned>(tracker_resets));
                             auto status = p.h;
                             status.flags = 0;
                             estimator.inputTrackerStatus(status);
@@ -162,12 +181,31 @@ int main(int argc, char **argv) {
                 last_report = now;
                 std::cout << "VINS IPC rejected=" << rejected
                           << " tracker_session=" << tracker_session << '\n';
+                // Rejected packets are logged when the count moves (at most every 5 s); a liveness line every 30 s.
+                if (rejected != logged_rejected && now - last_rejected_log >= 5000000000ULL) {
+                    navbridge::logf(navbridge::LogLevel::Warn, "ipc", "rejected %llu IPC packet(s) since last report (total %llu)",
+                                    static_cast<unsigned long long>(rejected - logged_rejected),
+                                    static_cast<unsigned long long>(rejected));
+                    logged_rejected = rejected;
+                    last_rejected_log = now;
+                }
+                if (now - last_alive_log >= 30000000000ULL) {
+                    navbridge::logf(navbridge::LogLevel::Info, "main", "alive: rejected=%llu tracker_session=%llu log_dropped=%llu",
+                                    static_cast<unsigned long long>(rejected),
+                                    static_cast<unsigned long long>(tracker_session),
+                                    static_cast<unsigned long long>(navbridge::session_log().dropped()));
+                    last_alive_log = now;
+                }
             }
         }
         gogogo = false;
+        navbridge::logf(navbridge::LogLevel::Info, "main", "stop requested (signal %d); shutting down",
+                        static_cast<int>(stop_signal));
     } catch (const std::exception &e) {
         gogogo = false;
         std::cerr << "VINS stopped: " << e.what() << '\n';
+        navbridge::logf(navbridge::LogLevel::Error, "main", "VINS stopped: %s", e.what());
+        navbridge::session_log().stop("fatal error");
         return 1;
     }
     if (imu_fd >= 0) {
@@ -184,5 +222,6 @@ int main(int argc, char **argv) {
     }
     if (pub_sock >= 0)
         close(pub_sock);
+    navbridge::session_log().stop("normal shutdown");
     return 0;
 }

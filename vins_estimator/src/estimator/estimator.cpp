@@ -10,6 +10,7 @@
 #include "estimator.h"
 #include "../utility/visualization.h"
 #include <cstdio>
+#include "navbridge/session_log.hpp"
 #include "navbridge/solver_diagnostics.hpp"
 #include "navbridge/feature_schedule.hpp"
 
@@ -81,6 +82,7 @@ void Estimator::clearState(uint32_t reason, navbridge::ResetRequest request) {
     const uint64_t reset_id = ++nav_clear_sequence;
     const auto first_line = navbridge::reset_event("before", reset_id, getpid(), actual_reset, request, before, planned, before);
     std::fprintf(stderr, "%s\n", first_line.c_str()); std::fflush(stderr);
+    navbridge::log_line(actual_reset ? navbridge::LogLevel::Warn : navbridge::LogLevel::Info, "reset", first_line);
     if (nav_constructed)
         nav_health.reset();
     nav_constructed = true;
@@ -155,6 +157,7 @@ void Estimator::clearState(uint32_t reason, navbridge::ResetRequest request) {
     const auto after = resetSnapshot(true);
     const auto last_line = navbridge::reset_event("after", reset_id, getpid(), actual_reset, request, before, after, after);
     std::fprintf(stderr, "%s\n", last_line.c_str()); std::fflush(stderr);
+    navbridge::log_line(actual_reset ? navbridge::LogLevel::Warn : navbridge::LogLevel::Info, "reset", last_line);
     // mProcess.unlock();
 }
 
@@ -1323,8 +1326,10 @@ void Estimator::optimization()
                 double(diagnostic_start-diagnostic_solve_start)*1e-9, diagnostic_start*1e-9,
                 []() { return navbridge::monotonic_ns()*1e-9; });
             std::fprintf(stderr, "%s\n", event.c_str());
+            navbridge::log_line(navbridge::LogLevel::Info, "solver", event);
         } catch (...) {
             std::fprintf(stderr, "VINS_SOLVER_DIAGNOSTIC_ERROR observation unavailable\n");
+            navbridge::log_line(navbridge::LogLevel::Error, "solver", "VINS_SOLVER_DIAGNOSTIC_ERROR observation unavailable");
         }
     }
     if(!nav_solver_ok)return;

@@ -10,7 +10,9 @@
 #include "visualization.h"
 #include "navbridge/posix.hpp"
 #include "navbridge/math.hpp"
+#include "navbridge/session_log.hpp"
 #include <iostream>
+#include <sstream>
 #include <netinet/in.h>
 static int pose_socket = -1;
 static sockaddr_un pose_address{};
@@ -72,7 +74,8 @@ void pubOdometry(const Estimator &e) {
         previous_faults != p.faults || previous_generation != h.generation) {
         const double capture_age = e.nav_header.sensor_ns && e.nav_header.capture_ns ?
             (int64_t(now) - int64_t(e.nav_header.capture_ns)) * 1e-9 : -1;
-        std::cout << "VINS NAV state=" << int(p.state) << " generation=" << h.generation
+        std::ostringstream nav_line;
+        nav_line << "VINS NAV state=" << int(p.state) << " generation=" << h.generation
                   << " quality=" << int(p.quality) << " faults=" << p.faults
                   << " flags=" << h.flags << " resets=" << h.resets
                   << " capture_age_s=" << capture_age
@@ -84,7 +87,11 @@ void pubOdometry(const Estimator &e) {
                   << " gyro_radps=" << navbridge::norm(e.nav_pose.omega)
                   << " acc_bias=" << e.Bas[std::min(e.frame_count, WINDOW_SIZE)].norm()
                   << " gyro_bias=" << e.Bgs[std::min(e.frame_count, WINDOW_SIZE)].norm()
-                  << " pose_ipc_errors=" << send_errors << std::endl;
+                  << " pose_ipc_errors=" << send_errors;
+        std::cout << nav_line.str() << std::endl;
+        // Same line, timestamped, in this session's log; anything but Healthy is a warning.
+        navbridge::log_line(p.state == navbridge::State::Healthy ? navbridge::LogLevel::Info : navbridge::LogLevel::Warn,
+                            "nav", nav_line.str());
         previous_state = int(p.state); previous_faults = p.faults; previous_generation = h.generation;
     }
     // Retained legacy debug-only UDP interface, never used for ExternalNav.
