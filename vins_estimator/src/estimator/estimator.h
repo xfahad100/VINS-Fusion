@@ -13,6 +13,7 @@
 #include "navbridge/math.hpp"
 #include "navbridge/posix.hpp"
 #include "navbridge/reset_diagnostics.hpp"
+#include "navbridge/stereo_grace.hpp"
 #include <atomic>
 #include <ceres/ceres.h>
 #include <eigen3/Eigen/Dense>
@@ -56,6 +57,9 @@ class Estimator {
                       const navbridge::Stats &stats = navbridge::Stats{});
     void inputTrackerStatus(const navbridge::Header &header);
     navbridge::HealthMachine nav_health;
+    navbridge::StereoGrace nav_stereo_grace; // how long min_stereo may be unmet while Healthy
+    bool nav_stereo_grace_active = false;    // for the session log only
+    uint32_t nav_received = 0;               // corners in the frame just processed (with or without depth)
     navbridge::Header nav_header;
     navbridge::Stats nav_stats;
     navbridge::Pose nav_pose;

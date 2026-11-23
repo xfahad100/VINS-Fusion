@@ -90,6 +90,9 @@ void Estimator::clearState(uint32_t reason, navbridge::ResetRequest request) {
     nav_header = navbridge::Header{};
     nav_have_previous = false;
     nav_solver_ok = false;
+    nav_stereo_grace.reset();
+    nav_stereo_grace_active = false;
+    nav_received = 0;
     nav_reset_requested = false;
     nav_pending_reset = navbridge::ResetRequest{};
     nav_last_imu_t = nav_last_feature_t = nav_imu_gap = 0;
@@ -402,6 +405,7 @@ void Estimator::processMeasurements() {
         } else if (have) {
             nav_header = feature.header;
             nav_stats = feature.stats;
+            nav_received = uint32_t(feature.features.size());
             nav_stats.imu_gap_s = std::max(nav_stats.imu_gap_s, imu_gap);
             bool interval_ok = true;
             navbridge::ResetTrigger integration_trigger;
@@ -498,9 +502,30 @@ void Estimator::captureNavOutput() {
                         omega.allFinite() && Bas[i].allFinite() && Bgs[i].allFinite() &&
                         std::abs(Rs[i].determinant() - 1) < 0.02 &&
                         (Rs[i].transpose() * Rs[i] - Matrix3d::Identity()).norm() < 0.02;
+    // Corners with stereo depth may be scarce for a limited time (far scene); see stereo_grace.hpp.
+    const bool stereo_ok = nav_stereo_grace.ok(now * 1e-9, int(nav_stats.stereo), nav_health.limits.min_stereo,
+                                               nav_health.state == navbridge::State::Healthy,
+                                               int(nav_received) >= nav_health.limits.min_features);
+    const bool grace_active = stereo_ok && int(nav_stats.stereo) < nav_health.limits.min_stereo;
+    if (grace_active != nav_stereo_grace_active) {
+        nav_stereo_grace_active = grace_active;
+        if (grace_active)
+            navbridge::logf(navbridge::LogLevel::Warn, "health",
+                            "depth corners below min_stereo (stereo=%u received=%u tracked=%u min_stereo=%d): running on "
+                            "left-only corners, tolerated for %.1f s",
+                            unsigned(nav_stats.stereo), unsigned(nav_received), unsigned(nav_stats.tracked),
+                            nav_health.limits.min_stereo, nav_stereo_grace.grace_s);
+        else if (stereo_ok)
+            navbridge::logf(navbridge::LogLevel::Info, "health", "depth corners back above min_stereo (stereo=%u received=%u)",
+                            unsigned(nav_stats.stereo), unsigned(nav_received));
+        else
+            navbridge::logf(navbridge::LogLevel::Warn, "health",
+                            "depth corners below min_stereo and no allowance left (stereo=%u received=%u tracked=%u)",
+                            unsigned(nav_stats.stereo), unsigned(nav_received), unsigned(nav_stats.tracked));
+    }
     bool good = finite && nav_solver_ok && nav_residual_rms < nav_health.limits.max_residual_rms &&
                 int(nav_stats.tracked) >= nav_health.limits.min_features &&
-                int(nav_stats.stereo) >= nav_health.limits.min_stereo &&
+                stereo_ok &&
                 nav_stats.survival >= nav_health.limits.min_survival &&
                 nav_stats.imu_gap_s <= nav_health.limits.max_imu_gap_s &&
                 nav_stats.image_hz >= 1 / nav_health.limits.max_feature_gap_s &&

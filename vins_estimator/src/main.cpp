@@ -64,6 +64,7 @@ int main(int argc, char **argv) {
         l.min_features = int(c.number("min_features", 15, 5, 120));
         l.min_stereo = int(c.number("min_stereo", 10, 5, 120));
         l.min_survival = c.number("min_survival", 0.3, 0, 1);
+        estimator.nav_stereo_grace.grace_s = c.number("stereo_grace_s", 3, 0, 600);
         estimator.nav_solver_threads = int(c.number("solver_threads", 2, 1, 4));
         imu_path = c.text("imu_socket", "/tmp/chobits_imu");
         feature_path = c.text("feature_socket", "/tmp/chobits_features");
@@ -72,8 +73,10 @@ int main(int argc, char **argv) {
         c.finish();
         navbridge::logf(navbridge::LogLevel::Info, "main",
                         "config ok: warmup_s=%.2f recovery_s=%.2f failure_s=%.2f max_sensor_age_s=%.3f max_imu_gap_s=%.3f "
-                        "max_feature_gap_s=%.3f solver_threads=%d imu=%s features=%s tracking=%s pose=%s",
+                        "max_feature_gap_s=%.3f min_features=%d min_stereo=%d stereo_grace_s=%.1f solver_threads=%d "
+                        "imu=%s features=%s tracking=%s pose=%s",
                         l.warmup_s, l.recovery_s, l.failure_s, l.max_age_s, l.max_imu_gap_s, l.max_feature_gap_s,
+                        l.min_features, l.min_stereo, estimator.nav_stereo_grace.grace_s,
                         estimator.nav_solver_threads, imu_path.c_str(), feature_path.c_str(), status_path.c_str(),
                         pose_path.c_str());
         imu_fd = navbridge::bind_unix(imu_path);
@@ -157,6 +160,11 @@ int main(int argc, char **argv) {
                                 x << fp.left[0], fp.left[1], 1, fp.left[2], fp.left[3], fp.left[4],
                                     fp.left[5];
                                 frame[int(fp.id)].emplace_back(0, x);
+                                // A left-only corner (no stereo depth, e.g. a far scene) has no
+                                // camera-1 observation. The estimator handles that case itself:
+                                // it adds stereo factors only where one exists.
+                                if (!navbridge::has_right(fp))
+                                    continue;
                                 x << fp.right[0], fp.right[1], 1, fp.right[2], fp.right[3],
                                     fp.right[4], fp.right[5];
                                 frame[int(fp.id)].emplace_back(1, x);

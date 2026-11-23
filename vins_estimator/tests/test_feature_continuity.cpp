@@ -49,4 +49,26 @@ int main() {
     front.addFeatureCheckParallax(10,frame(11,false),0);front.removeFront(10);
     front.addFeatureCheckParallax(10,frame(12,true),0);
     assert(target(front).start_frame==10 && target(front).feature_per_frame.size()==1);
+    // A corner whose stereo depth comes and goes is sent left-only in between
+    // (one camera-0 observation, no camera-1 observation). That is not a gap:
+    // it stays one unbroken track, and only the frames that had a right
+    // observation are marked stereo.
+    FeatureManager mixed(rotations);
+    for(int i=0;i<6;++i) {
+        Frame f=frame(i,true);
+        if(i==2||i==3) f[7].pop_back();
+        mixed.addFeatureCheckParallax(i,f,0);
+    }
+    assert(target(mixed).start_frame==0 && target(mixed).endFrame()==5);
+    assert(target(mixed).feature_per_frame.size()==6);
+    for(int i=0;i<6;++i) assert(target(mixed).feature_per_frame[i].is_stereo==(i!=2 && i!=3));
+    // A scene with no stereo depth at all: every corner left-only, tracks still build up.
+    FeatureManager far(rotations);
+    for(int i=0;i<6;++i) {
+        Frame f=frame(i,true);
+        for(auto &corner:f) corner.second.pop_back();
+        far.addFeatureCheckParallax(i,f,0);
+    }
+    assert(target(far).feature_per_frame.size()==6 && !target(far).feature_per_frame[0].is_stereo);
+    assert(far.getFeatureCount()==2);
 }
