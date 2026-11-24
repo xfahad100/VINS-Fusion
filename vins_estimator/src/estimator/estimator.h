@@ -12,6 +12,7 @@
 #include "navbridge/health.hpp"
 #include "navbridge/math.hpp"
 #include "navbridge/pose_jumps.hpp"
+#include "navbridge/bias_anchor.hpp"
 #include "navbridge/posix.hpp"
 #include "navbridge/reset_diagnostics.hpp"
 #include "navbridge/stereo_grace.hpp"
@@ -27,6 +28,7 @@
 #include <thread>
 #include <unordered_map>
 
+#include "../factor/bias_anchor_factor.h"
 #include "../factor/imu_factor.h"
 #include "../factor/marginalization_factor.h"
 #include "../factor/pose_local_parameterization.h"
@@ -62,6 +64,13 @@ class Estimator {
     navbridge::StereoGrace nav_stereo_grace; // how long min_stereo may be unmet while Healthy
     bool nav_stereo_grace_active = false;    // for the session log only
     uint32_t nav_received = 0;               // corners in the frame just processed (with or without depth)
+    navbridge::BiasAnchor nav_bias_anchor;   // acc_bias_anchor_sigma_mps2; off while sigma == 0
+    double nav_keyframe_max_interval_s = 0;  // keyframe_max_interval_s; 0 = parallax rule only
+    // For the session log: IMU links used by the last solve / frame pairs in the window, the longest
+    // link in the window, and whether the last frame was a keyframe (and made one by the time rule).
+    int nav_imu_links_used = 0, nav_imu_links_total = 0;
+    double nav_imu_link_max_s = 0;
+    bool nav_keyframe = false, nav_keyframe_forced = false;
     navbridge::Header nav_header;
     navbridge::Stats nav_stats;
     navbridge::Pose nav_pose;

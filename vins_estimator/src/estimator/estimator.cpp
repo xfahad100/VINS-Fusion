@@ -100,6 +100,9 @@ void Estimator::clearState(uint32_t reason, navbridge::ResetRequest request) {
     nav_track_break.reset();
     nav_vision_points.clear();
     nav_track_break_now = false;
+    nav_imu_links_used = nav_imu_links_total = 0;
+    nav_imu_link_max_s = 0;
+    nav_keyframe = nav_keyframe_forced = false;
     nav_reset_requested = false;
     nav_pending_reset = navbridge::ResetRequest{};
     nav_last_imu_t = nav_last_feature_t = nav_imu_gap = 0;
@@ -747,6 +750,19 @@ void Estimator::processImage(const map<int, vector<pair<int, Eigen::Matrix<doubl
         marginalization_flag = MARGIN_SECOND_NEW;
         //printf("non-keyframe\n");
     }
+    // Standstill keyframes (keyframe_max_interval_s, off at 0): without parallax the newest frame's IMU
+    // samples are merged into the link before it, which is left out of the solve once it is over 10 s.
+    // Make this frame a keyframe instead as soon as that merged link would pass the limit.
+    nav_keyframe_forced = false;
+    if (USE_IMU && marginalization_flag == MARGIN_SECOND_NEW && solver_flag == NON_LINEAR &&
+        frame_count == WINDOW_SIZE && pre_integrations[WINDOW_SIZE - 1] && pre_integrations[WINDOW_SIZE] &&
+        navbridge::keyframe_due(pre_integrations[WINDOW_SIZE - 1]->sum_dt, pre_integrations[WINDOW_SIZE]->sum_dt,
+                                nav_keyframe_max_interval_s))
+    {
+        marginalization_flag = MARGIN_OLD;
+        nav_keyframe_forced = true;
+    }
+    nav_keyframe = marginalization_flag == MARGIN_OLD;
 
     ROS_DEBUG("%s", marginalization_flag ? "Non-keyframe" : "Keyframe");
     ROS_DEBUG("Solving %d", frame_count);
@@ -1337,14 +1353,29 @@ void Estimator::optimization()
     }
     if(USE_IMU)
     {
+        nav_imu_links_used = 0;
+        nav_imu_links_total = frame_count;
+        nav_imu_link_max_s = 0;
         for (int i = 0; i < frame_count; i++)
         {
             int j = i + 1;
+            nav_imu_link_max_s = std::max(nav_imu_link_max_s, pre_integrations[j]->sum_dt);
             if (pre_integrations[j]->sum_dt > 10.0)
                 continue;
+            ++nav_imu_links_used;
             IMUFactor* imu_factor = new IMUFactor(pre_integrations[j]);
             const auto diagnostic_id = problem.AddResidualBlock(imu_factor, NULL, para_Pose[i], para_SpeedBias[i], para_Pose[j], para_SpeedBias[j]);
             if (diagnostic_sample) diagnostic_imu.add(diagnostic_id);
+        }
+        // Accelerometer-bias anchor (acc_bias_anchor_sigma_mps2, off at 0). Applied to every frame in
+        // the window at solve time only; it is not folded into the marginalization prior, so it is
+        // never counted twice.
+        if (nav_bias_anchor.enabled())
+        {
+            const double frame_sigma = nav_bias_anchor.frame_sigma(frame_count + 1);
+            for (int i = 0; i <= frame_count; i++)
+                problem.AddResidualBlock(new BiasAnchorFactor(nav_bias_anchor.reference, frame_sigma), NULL,
+                                         para_SpeedBias[i]);
         }
     }
 

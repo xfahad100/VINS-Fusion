@@ -100,7 +100,17 @@ void pubOdometry(const Estimator &e) {
                   << " vision_mismatch_frames=" << e.nav_vision_mismatch_frames
                   << " vision_worst=" << e.nav_vision_worst
                   << " vision_trips=" << e.nav_vision_monitor.trips
-                  << " track_breaks=" << e.nav_track_break.count;
+                  << " track_breaks=" << e.nav_track_break.count
+                  // Is the bias tied to the rest of the window? links used / frame pairs, longest link,
+                  // last frame a keyframe (2 = made one by keyframe_max_interval_s), anchor setting,
+                  // and the bias as a vector in the IMU frame.
+                  << " imu_links=" << e.nav_imu_links_used << "/" << e.nav_imu_links_total
+                  << " imu_link_s=" << e.nav_imu_link_max_s
+                  << " keyframe=" << (e.nav_keyframe_forced ? 2 : e.nav_keyframe ? 1 : 0)
+                  << " bias_anchor=" << e.nav_bias_anchor.sigma
+                  << " acc_bias_xyz=" << e.Bas[std::min(e.frame_count, WINDOW_SIZE)].x() << ","
+                  << e.Bas[std::min(e.frame_count, WINDOW_SIZE)].y() << ","
+                  << e.Bas[std::min(e.frame_count, WINDOW_SIZE)].z();
         std::cout << nav_line.str() << std::endl;
         // Same line, timestamped, in this session's log; anything but Healthy is a warning.
         navbridge::log_line(p.state == navbridge::State::Healthy ? navbridge::LogLevel::Info : navbridge::LogLevel::Warn,

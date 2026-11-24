@@ -74,6 +74,13 @@ int main(int argc, char **argv) {
         estimator.nav_vision.tolerance_m = c.number("vision_check_tolerance_m", 0.15, 0.05, 2);
         estimator.nav_vision.tolerance_ratio = c.number("vision_check_tolerance_ratio", 0.3, 0.05, 2);
         estimator.nav_track_break_restart = c.boolean("tracking_break_restart", false);
+        // Both off at 0 (the default). See config/navigation.conf and navbridge/bias_anchor.hpp.
+        estimator.nav_bias_anchor.sigma = c.number("acc_bias_anchor_sigma_mps2", 0, 0, 5);
+        if (!navbridge::bias_anchor_sigma_valid(estimator.nav_bias_anchor.sigma))
+            throw std::runtime_error("invalid config number acc_bias_anchor_sigma_mps2 (0 = off, otherwise 0.05 to 5)");
+        estimator.nav_keyframe_max_interval_s = c.number("keyframe_max_interval_s", 0, 0, 9);
+        if (!navbridge::keyframe_interval_valid(estimator.nav_keyframe_max_interval_s))
+            throw std::runtime_error("invalid config number keyframe_max_interval_s (0 = off, otherwise 0.2 to 9)");
         estimator.nav_solver_threads = int(c.number("solver_threads", 2, 1, 4));
         imu_path = c.text("imu_socket", "/tmp/chobits_imu");
         feature_path = c.text("feature_socket", "/tmp/chobits_features");
@@ -83,11 +90,13 @@ int main(int argc, char **argv) {
         navbridge::logf(navbridge::LogLevel::Info, "main",
                         "config ok: warmup_s=%.2f recovery_s=%.2f failure_s=%.2f max_sensor_age_s=%.3f max_imu_gap_s=%.3f "
                         "max_feature_gap_s=%.3f min_features=%d min_stereo=%d stereo_grace_s=%.1f solver_threads=%d "
+                        "max_acc_bias_mps2=%.2f acc_bias_anchor_sigma_mps2=%.2f keyframe_max_interval_s=%.2f "
                         "imu=%s features=%s tracking=%s pose=%s",
                         l.warmup_s, l.recovery_s, l.failure_s, l.max_age_s, l.max_imu_gap_s, l.max_feature_gap_s,
                         l.min_features, l.min_stereo, estimator.nav_stereo_grace.grace_s,
-                        estimator.nav_solver_threads, imu_path.c_str(), feature_path.c_str(), status_path.c_str(),
-                        pose_path.c_str());
+                        estimator.nav_solver_threads, l.max_acc_bias, estimator.nav_bias_anchor.sigma,
+                        estimator.nav_keyframe_max_interval_s, imu_path.c_str(), feature_path.c_str(),
+                        status_path.c_str(), pose_path.c_str());
         navbridge::logf(navbridge::LogLevel::Info, "main",
                         "config ok: pose_jump_tolerance_s=%.2f vision_check_enforce=%d vision_check_hold_s=%.2f "
                         "vision_check_tolerance_m=%.2f vision_check_tolerance_ratio=%.2f tracking_break_restart=%d "
