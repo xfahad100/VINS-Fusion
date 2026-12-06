@@ -11,9 +11,11 @@
 
 #include "navbridge/health.hpp"
 #include "navbridge/math.hpp"
+#include "navbridge/pose_jumps.hpp"
 #include "navbridge/posix.hpp"
 #include "navbridge/reset_diagnostics.hpp"
 #include "navbridge/stereo_grace.hpp"
+#include "navbridge/vision_motion.hpp"
 #include <atomic>
 #include <ceres/ceres.h>
 #include <eigen3/Eigen/Dense>
@@ -75,6 +77,22 @@ class Estimator {
     navbridge::Header nav_previous_header;
     navbridge::Pose nav_previous_pose;
     bool nav_have_previous = false;
+    // A jumped pose is held back for a while instead of resetting at once (pose_jumps.hpp), and
+    // the estimator's movement is checked against the stereo picture (vision_motion.hpp).
+    navbridge::JumpTolerance nav_jumps;
+    navbridge::VisionMotion nav_vision;
+    navbridge::MismatchMonitor nav_vision_monitor;
+    navbridge::VisionVerdict nav_vision_verdict; // of the frame just processed, for the log
+    navbridge::TrackBreak nav_track_break;
+    std::vector<navbridge::StereoPoint> nav_vision_points; // corners with depth of the frame being processed
+    bool nav_vision_enforce = false;      // false: the check only reports; true: it resets the estimator
+    bool nav_track_break_restart = false; // true: reset when the tracker loses most corners in one frame
+    bool nav_track_break_now = false;
+    // For the log: how often the picture gave a verdict and disagreed (since program start), and
+    // the largest difference/allowed ratio of the last completed block of 100 frames.
+    uint64_t nav_vision_frames = 0, nav_vision_known_frames = 0, nav_vision_mismatch_frames = 0;
+    double nav_vision_worst = 0, nav_vision_worst_block = 0;
+    void noteVisionFrame(const map<int, vector<pair<int, Eigen::Matrix<double, 7, 1>>>> &features, uint32_t tracked);
     void captureNavOutput();
     void inputImage(double t, const cv::Mat &_img, const cv::Mat &_img1 = cv::Mat());
     void processIMU(double t, double dt, const Vector3d &linear_acceleration,

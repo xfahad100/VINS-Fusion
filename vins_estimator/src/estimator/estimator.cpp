@@ -93,6 +93,13 @@ void Estimator::clearState(uint32_t reason, navbridge::ResetRequest request) {
     nav_stereo_grace.reset();
     nav_stereo_grace_active = false;
     nav_received = 0;
+    nav_jumps.reset();
+    nav_vision.reset();
+    nav_vision_monitor.reset();
+    nav_vision_verdict = navbridge::VisionVerdict{};
+    nav_track_break.reset();
+    nav_vision_points.clear();
+    nav_track_break_now = false;
     nav_reset_requested = false;
     nav_pending_reset = navbridge::ResetRequest{};
     nav_last_imu_t = nav_last_feature_t = nav_imu_gap = 0;
@@ -440,6 +447,7 @@ void Estimator::processMeasurements() {
                 setParameter();
             } else {
                 const auto generation = nav_health.generation;
+                noteVisionFrame(feature.features, feature.stats.tracked);
                 processImage(feature.features, feature.t);
                 if (generation == nav_health.generation) {
                     prevTime = curTime;
@@ -486,6 +494,25 @@ void Estimator::processMeasurements() {
             break;
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
+}
+
+// The corners with stereo depth of the frame about to be solved, as 3-D points in the left
+// camera frame, for the check in captureNavOutput (navbridge/vision_motion.hpp). The tracker
+// sends rectified, normalized coordinates, so depth = baseline / (left x - right x).
+void Estimator::noteVisionFrame(const map<int, vector<pair<int, Eigen::Matrix<double, 7, 1>>>> &features,
+                                uint32_t tracked) {
+    nav_vision_points.clear();
+    const double baseline = (tic[1] - tic[0]).norm();
+    for (const auto &kv : features) {
+        const auto &seen = kv.second;
+        if (seen.size() < 2 || seen[0].first != 0 || seen[1].first != 1)
+            continue; // a left-only corner has no depth
+        navbridge::StereoPoint point;
+        if (navbridge::stereo_point(uint32_t(kv.first), seen[0].second(0), seen[0].second(1), seen[1].second(0),
+                                    baseline, point))
+            nav_vision_points.push_back(point);
+    }
+    nav_track_break_now = nav_track_break.update(tracked);
 }
 
 void Estimator::captureNavOutput() {
@@ -558,8 +585,56 @@ void Estimator::captureNavOutput() {
         (nav_header.flags & (navbridge::CameraOK | navbridge::ImuOK | navbridge::ClockOK)) ==
             (navbridge::CameraOK | navbridge::ImuOK | navbridge::ClockOK) &&
         capture_recent;
+    // A jumped pose is never published (good is false below). Whether it also resets the
+    // estimator is decided by nav_jumps: at once with pose_jump_tolerance_s = 0 (as before),
+    // otherwise only when jumps keep coming for that long.
+    const bool jump_reset = nav_jumps.update(now * 1e-9, discontinuity);
+    if (discontinuity && !jump_reset && nav_jumps.in_episode == 1)
+        navbridge::logf(navbridge::LogLevel::Warn, "health",
+                        "pose jump held back, estimator keeps running (reset if jumps go on for %.1f s)",
+                        nav_jumps.tolerance_s);
+    // The estimator's movement over the last half second against the movement measured from the
+    // stereo picture alone. It always reports; it resets only with vision_check_enforce = true.
+    bool vision_reset = false;
+    nav_vision_verdict = navbridge::VisionVerdict{};
+    if (finite && solver_flag == NON_LINEAR) {
+        const Eigen::Vector3d camera = Ps[i] + Rs[i] * tic[0];
+        const Eigen::Matrix3d camera_r = Rs[i] * ric[0];
+        const double camera_p[3] = {camera.x(), camera.y(), camera.z()};
+        const double camera_rot[9] = {camera_r(0, 0), camera_r(0, 1), camera_r(0, 2), camera_r(1, 0), camera_r(1, 1),
+                                      camera_r(1, 2), camera_r(2, 0), camera_r(2, 1), camera_r(2, 2)};
+        const double frame_s = nav_header.sensor_ns * 1e-9;
+        nav_vision_verdict = nav_vision.update(frame_s, nav_vision_points, camera_p, camera_rot);
+        nav_vision_known_frames += nav_vision_verdict.known ? 1 : 0;
+        nav_vision_mismatch_frames += nav_vision_verdict.mismatch ? 1 : 0;
+        if (nav_vision_verdict.known && nav_vision_verdict.allowed_m > 0)
+            nav_vision_worst_block = std::max(nav_vision_worst_block,
+                                              nav_vision_verdict.difference_m / nav_vision_verdict.allowed_m);
+        if (++nav_vision_frames % 100 == 0) {
+            nav_vision_worst = nav_vision_worst_block;
+            nav_vision_worst_block = 0;
+        }
+        if (nav_vision_monitor.update(frame_s, nav_vision_verdict.known, nav_vision_verdict.mismatch)) {
+            vision_reset = nav_vision_enforce;
+            navbridge::logf(navbridge::LogLevel::Warn, "health",
+                            "vision check: estimator moved %.2f m, the stereo picture says %.2f m (difference %.2f m, "
+                            "allowed %.2f m) over %.2f s with %d corners, for %.1f s: %s",
+                            nav_vision_verdict.estimator_m, nav_vision_verdict.vision_m,
+                            nav_vision_verdict.difference_m, nav_vision_verdict.allowed_m, nav_vision_verdict.span_s,
+                            nav_vision_verdict.corners, nav_vision_monitor.held_s(),
+                            nav_vision_enforce ? "estimator reset" : "reported only (vision_check_enforce = false)");
+        }
+    }
+    const bool break_now = nav_track_break_now && solver_flag == NON_LINEAR;
+    nav_track_break_now = false;
+    if (break_now)
+        navbridge::logf(navbridge::LogLevel::Warn, "health",
+                        "tracker lost most of its corners in one frame (now %u): %s", unsigned(nav_stats.tracked),
+                        nav_track_break_restart ? "estimator reset" : "reported only (tracking_break_restart = false)");
+    const bool break_reset = break_now && nav_track_break_restart;
     const bool failed = nav_health.update(now * 1e-9, sensors, solver_flag == NON_LINEAR,
-                                          good && !discontinuity, !finite || discontinuity);
+                                          good && !discontinuity,
+                                          !finite || jump_reset || vision_reset || break_reset);
     nav_pose.state = nav_health.state;
     nav_pose.stats = nav_stats;
     nav_pose.faults = (!sensors ? 1 : 0) | (!good ? 2 : 0) | (!finite ? 4 : 0) |
@@ -583,7 +658,9 @@ void Estimator::captureNavOutput() {
         pubOdometry(*this);
         clearState(navbridge::ResetPoseHealth |
             (!finite ? navbridge::ResetPoseNumeric : 0) |
-            (discontinuity ? navbridge::ResetPoseJump : 0));
+            (discontinuity ? navbridge::ResetPoseJump : 0) |
+            (vision_reset ? navbridge::ResetVisionMismatch : 0) |
+            (break_reset ? navbridge::ResetTrackingBreak : 0));
         setParameter();
     }
 }

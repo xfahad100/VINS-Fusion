@@ -65,6 +65,15 @@ int main(int argc, char **argv) {
         l.min_stereo = int(c.number("min_stereo", 10, 5, 120));
         l.min_survival = c.number("min_survival", 0.3, 0, 1);
         estimator.nav_stereo_grace.grace_s = c.number("stereo_grace_s", 3, 0, 600);
+        // Optional. The defaults keep the previous behaviour: a pose jump resets at once, and the
+        // picture check and the tracker-break rule only report (see config/navigation.conf).
+        estimator.nav_jumps.tolerance_s = c.number("pose_jump_tolerance_s", 0, 0, 10);
+        estimator.nav_jumps.quiet_s = l.recovery_s;
+        estimator.nav_vision_enforce = c.boolean("vision_check_enforce", false);
+        estimator.nav_vision_monitor.hold_s = c.number("vision_check_hold_s", 0.5, 0.2, 5);
+        estimator.nav_vision.tolerance_m = c.number("vision_check_tolerance_m", 0.15, 0.05, 2);
+        estimator.nav_vision.tolerance_ratio = c.number("vision_check_tolerance_ratio", 0.3, 0.05, 2);
+        estimator.nav_track_break_restart = c.boolean("tracking_break_restart", false);
         estimator.nav_solver_threads = int(c.number("solver_threads", 2, 1, 4));
         imu_path = c.text("imu_socket", "/tmp/chobits_imu");
         feature_path = c.text("feature_socket", "/tmp/chobits_features");
@@ -79,6 +88,14 @@ int main(int argc, char **argv) {
                         l.min_features, l.min_stereo, estimator.nav_stereo_grace.grace_s,
                         estimator.nav_solver_threads, imu_path.c_str(), feature_path.c_str(), status_path.c_str(),
                         pose_path.c_str());
+        navbridge::logf(navbridge::LogLevel::Info, "main",
+                        "config ok: pose_jump_tolerance_s=%.2f vision_check_enforce=%d vision_check_hold_s=%.2f "
+                        "vision_check_tolerance_m=%.2f vision_check_tolerance_ratio=%.2f tracking_break_restart=%d "
+                        "max_speed_mps=%.1f max_position_prediction_error_m=%.2f",
+                        estimator.nav_jumps.tolerance_s, int(estimator.nav_vision_enforce),
+                        estimator.nav_vision_monitor.hold_s, estimator.nav_vision.tolerance_m,
+                        estimator.nav_vision.tolerance_ratio, int(estimator.nav_track_break_restart), l.max_speed,
+                        l.max_position_error);
         imu_fd = navbridge::bind_unix(imu_path);
         features_fd = navbridge::bind_unix(feature_path);
         status_fd = navbridge::bind_unix(status_path);

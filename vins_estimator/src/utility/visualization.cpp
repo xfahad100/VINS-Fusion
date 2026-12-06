@@ -87,7 +87,20 @@ void pubOdometry(const Estimator &e) {
                   << " gyro_radps=" << navbridge::norm(e.nav_pose.omega)
                   << " acc_bias=" << e.Bas[std::min(e.frame_count, WINDOW_SIZE)].norm()
                   << " gyro_bias=" << e.Bgs[std::min(e.frame_count, WINDOW_SIZE)].norm()
-                  << " pose_ipc_errors=" << send_errors;
+                  << " pose_ipc_errors=" << send_errors
+                  << " jumps=" << e.nav_jumps.total << " jump_episode=" << e.nav_jumps.in_episode
+                  << " vision_known=" << int(e.nav_vision_verdict.known)
+                  << " vision_m=" << e.nav_vision_verdict.vision_m
+                  << " vision_est_m=" << e.nav_vision_verdict.estimator_m
+                  << " vision_diff_m=" << e.nav_vision_verdict.difference_m
+                  << " vision_allowed_m=" << e.nav_vision_verdict.allowed_m
+                  << " vision_n=" << e.nav_vision_verdict.corners
+                  << " vision_frames=" << e.nav_vision_frames
+                  << " vision_known_frames=" << e.nav_vision_known_frames
+                  << " vision_mismatch_frames=" << e.nav_vision_mismatch_frames
+                  << " vision_worst=" << e.nav_vision_worst
+                  << " vision_trips=" << e.nav_vision_monitor.trips
+                  << " track_breaks=" << e.nav_track_break.count;
         std::cout << nav_line.str() << std::endl;
         // Same line, timestamped, in this session's log; anything but Healthy is a warning.
         navbridge::log_line(p.state == navbridge::State::Healthy ? navbridge::LogLevel::Info : navbridge::LogLevel::Warn,

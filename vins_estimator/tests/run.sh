@@ -16,3 +16,5 @@ PYTHONDONTWRITEBYTECODE=1 python3 tests/test_oak_extrinsics.py
 
 ${CXX:-g++} -std=c++14 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -Iinclude tests/test_feature_schedule.cpp -o build-tests/test_feature_schedule
 ./build-tests/test_feature_schedule
+${CXX:-g++} -std=c++14 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -Iinclude tests/test_vision_motion.cpp -o build-tests/test_vision_motion
+./build-tests/test_vision_motion

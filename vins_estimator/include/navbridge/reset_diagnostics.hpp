@@ -17,7 +17,8 @@ enum ResetReason : uint32_t {
     ResetImageStale = 1u << 15, ResetIntegration = 1u << 16,
     ResetIdleHealth = 1u << 17, ResetPoseHealth = 1u << 18,
     ResetPoseNumeric = 1u << 19, ResetPoseJump = 1u << 20,
-    ResetWindowNumeric = 1u << 21
+    ResetWindowNumeric = 1u << 21,
+    ResetVisionMismatch = 1u << 22, ResetTrackingBreak = 1u << 23
 };
 inline std::string reset_reason_names(uint32_t bits) {
     const std::pair<uint32_t, const char *> names[] = {
@@ -31,7 +32,8 @@ inline std::string reset_reason_names(uint32_t bits) {
         {ResetImageStale,"stale_image_capture"},{ResetIntegration,"invalid_imu_integration_interval"},
         {ResetIdleHealth,"idle_health_failure"},{ResetPoseHealth,"pose_health_failure"},
         {ResetPoseNumeric,"invalid_pose_or_rotation"},{ResetPoseJump,"pose_discontinuity"},
-        {ResetWindowNumeric,"nonfinite_estimator_window"}
+        {ResetWindowNumeric,"nonfinite_estimator_window"},
+        {ResetVisionMismatch,"vision_motion_mismatch"},{ResetTrackingBreak,"tracking_break"}
     };
     std::string result;
     for (const auto &item : names) if (bits & item.first) {
