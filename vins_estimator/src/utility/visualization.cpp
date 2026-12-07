@@ -13,6 +13,8 @@
 #include "navbridge/session_log.hpp"
 #include <iostream>
 #include <sstream>
+#include <locale>
+#include <algorithm>
 #include <netinet/in.h>
 static int pose_socket = -1;
 static sockaddr_un pose_address{};
@@ -111,6 +113,25 @@ void pubOdometry(const Estimator &e) {
                   << " acc_bias_xyz=" << e.Bas[std::min(e.frame_count, WINDOW_SIZE)].x() << ","
                   << e.Bas[std::min(e.frame_count, WINDOW_SIZE)].y() << ","
                   << e.Bas[std::min(e.frame_count, WINDOW_SIZE)].z();
+        // Camera-to-IMU placement as the estimator holds it now (it moves only with estimate_extrinsic: 1).
+        // ex_dev_deg = angle between it and the configured one; ex0/ex1 = rows of [R|t] for body_T_cam0/1.
+        {
+            const int cameras = std::min<int>(NUM_OF_CAM, 2);
+            if (cameras > 0 && !RIC.empty()) {
+                const Eigen::Matrix3d turned = RIC[0].transpose() * e.ric[0];
+                nav_line << " ex_dev_deg=" << Eigen::AngleAxisd(turned).angle() * 180.0 / M_PI;
+            }
+            std::ostringstream ex;
+            ex.imbue(std::locale::classic());
+            ex.precision(9);
+            for (int c = 0; c < cameras; ++c) {
+                ex << " ex" << c << "=";
+                for (int r = 0; r < 3; ++r)
+                    ex << e.ric[c](r, 0) << "," << e.ric[c](r, 1) << "," << e.ric[c](r, 2) << ","
+                       << e.tic[c](r) << (r < 2 ? "," : "");
+            }
+            nav_line << ex.str();
+        }
         std::cout << nav_line.str() << std::endl;
         // Same line, timestamped, in this session's log; anything but Healthy is a warning.
         navbridge::log_line(p.state == navbridge::State::Healthy ? navbridge::LogLevel::Info : navbridge::LogLevel::Warn,
